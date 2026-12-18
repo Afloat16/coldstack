@@ -1,7 +1,8 @@
 """`coldmemory context`: Context.dev login, Find Me harvest, and Living ColdMemory web monitors.
 
 Auth order: CONTEXT_DEV_API_KEY (or --key-file), then the shared PKCE OAuth token at
-${XDG_CONFIG_HOME:-~/.config}/coldstack/context-oauth.json, then keyless single-URL reads.
+${XDG_CONFIG_HOME:-~/.config}/coldstack/context-oauth.json, then context-dev.key in the same
+config directory, then keyless single-URL reads.
 """
 
 import json
@@ -22,12 +23,13 @@ def register(subparsers):
         parser = actions.add_parser(name, help=text)
         parser.add_argument("--token-path", help="OAuth token file (default: XDG coldstack/context-oauth.json)")
         parser.add_argument("--key-file", help="0600 file holding a Context.dev API key (or set CONTEXT_DEV_API_KEY)")
-        parser.add_argument("--client-id", help="Context.dev OAuth client_id (or set CONTEXT_DEV_OAUTH_CLIENT_ID)")
+        parser.add_argument("--client-id", help="Context.dev OAuth client_id (default: ColdStack's public app, "
+                                                "or set CONTEXT_DEV_OAUTH_CLIENT_ID)")
         parser.add_argument("--json", action="store_true", help="print machine-readable JSON")
         return parser
 
     login = action("login", "connect Context.dev with native PKCE OAuth on a 127.0.0.1 callback")
-    login.add_argument("--scope", nargs="+", help="OAuth scopes (default: data:execute monitors:write)")
+    login.add_argument("--scope", nargs="+", help="OAuth scopes (default: data:execute monitors:write profile)")
     login.add_argument("--no-browser", action="store_true", help="print the sign-in link instead of opening a browser")
     action("status", "show the active auth mode: api_key, oauth, or keyless")
     action("logout", "revoke the stored OAuth connection and delete the local token file")
@@ -42,8 +44,12 @@ def register(subparsers):
     find_me.add_argument("--reddit", action="append", default=[], help="Reddit username, u/handle (repeatable)")
     find_me.add_argument("--pdf", action="append", default=[], help="local PDF or DOCX path (repeatable)")
     find_me.add_argument("--author-verified", action="store_true", help="attest that you wrote the harvested sources")
-    find_me.add_argument("--allow-non-zdr-ocr", action="store_true",
-                         help="turn off zero data retention so scanned PDFs can use remote OCR")
+    find_me.add_argument("--allow-non-zdr-ocr", action="store_true", help="let scanned PDFs use remote OCR")
+    find_me.add_argument("--zdr", action="store_true",
+                         help="parse documents with zero data retention (needs the ZDR entitlement on your org)")
+    find_me.add_argument("--force-ocr", action="store_true", help="OCR every PDF page, even pages with text")
+    find_me.add_argument("--describe-figures", action="store_true",
+                         help="describe charts and pictures in words (1 extra credit per page with a figure)")
 
     subscribe = action("subscribe", "watch a public URL with a Context.dev monitor and save a baseline note")
     subscribe.add_argument("url", help="public URL to watch")
@@ -91,13 +97,17 @@ def _status(args, client):
 def _logout(args, client):
     return {
         "disconnected": client.auth.revoke(),
-        "note": "Monitors keep running until removed with 'coldmemory context unsubscribe'.",
+        "note": "Monitors keep running until removed with 'coldmemory context unsubscribe'. "
+                "See or remove app access at https://context.dev/dashboard/connected-apps.",
     }
 
 
 def _find_me(args, client):
     from .context_dev import FindMeHarvester
 
+    if args.pdf and args.zdr and (args.allow_non_zdr_ocr or args.force_ocr or args.describe_figures):
+        raise ValueError("--zdr cannot be combined with --allow-non-zdr-ocr, --force-ocr or --describe-figures: "
+                         "Context.dev skips OCR and figure descriptions under zero data retention.")
     harvester = FindMeHarvester(client, args.vault)
     items, errors = [], []
     for url in args.youtube:
@@ -114,8 +124,10 @@ def _find_me(args, client):
         items.append(harvester.harvest_document(
             path,
             ocr=args.allow_non_zdr_ocr,
-            zdr=not args.allow_non_zdr_ocr,
+            zdr=args.zdr,
             allow_non_zdr_ocr=args.allow_non_zdr_ocr,
+            force_ocr=args.force_ocr,
+            describe_figures=args.describe_figures,
             author_verified=args.author_verified,
         ))
     if not items and not errors:

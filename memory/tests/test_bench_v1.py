@@ -2,6 +2,7 @@ import hashlib
 import os
 import re
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -154,7 +155,8 @@ def test_baseline_citations_are_real_before_edits(world):
 @pytest.fixture(scope="module")
 def outputs(tmp_path_factory):
     folders = [tmp_path_factory.mktemp("out") for _ in range(2)]
-    return [bench_v1.write_outputs(folder) for folder in folders], folders
+    with ThreadPoolExecutor(2) as pool:
+        return list(pool.map(bench_v1.write_outputs, folders)), folders
 
 
 def test_benchmark_outputs_are_identical_and_checksummed(outputs):

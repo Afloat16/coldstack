@@ -6,7 +6,7 @@ AI memory and signed `.cold` cartridge tooling that runs on your own hardware, y
   <img src="docs/assets/coldmemory-demo.svg" alt="ColdMemory live terminal demo: defeats 10/10 stale logs, redacts secrets, and forgets deleted files on the next query" width="840" />
 </p>
 
-**ColdMemory (`v0.7.2`)** turns plain Markdown notes and git repos into a verified, sub-100ms MCP memory layer for Claude Code, Claude Desktop, Cursor, Windsurf, OpenCode, Codex, OpenBot, Hermes, and Grok CLI. Every answer quotes live files on disk (`file:line`), forgets deleted notes on the very next call, and defeats stale-log repetition with a Keyed Decision Ledger. Scopes isolate bundles inside one server process (a `public` server process never opens `private` bundles), not against other programs running as the same OS user; use separate OS accounts for an OS-level boundary.
+**ColdMemory (`v0.7.3`)** turns plain Markdown notes and git repos into a verified, sub-100ms MCP memory layer for Claude Code, Claude Desktop, Cursor, Windsurf, OpenCode, Codex, OpenBot, Hermes, and Grok CLI. Every answer quotes live files on disk (`file:line`), forgets deleted notes on the very next call, and defeats stale-log repetition with a Keyed Decision Ledger. Scopes isolate bundles inside one server process (a `public` server process never opens `private` bundles), not against other programs running as the same OS user; use separate OS accounts for an OS-level boundary.
 
 | Proof (Measured on Real Workloads) | Result |
 |---|---|
@@ -193,10 +193,11 @@ All `.sqlite` and `.bin` index files are derived locally from your Markdown file
 From the repo root, inside the virtual environment (`memory/` tests also need `git`):
 
 ```bash
-pip install "./loader[test]"
+pip install --no-compile "./loader[test]" "setuptools>=70.1" -r memory/requirements-test.txt
 pip install --no-deps -e ./memory
 python -m pytest -q loader/tests
-python -m pytest -q memory/tests
+python -m pytest -q -m "not timed" -n 8 --dist loadscope --no-loadscope-reorder memory/tests
+python -m pytest -q -m timed memory/tests
 python -m pytest -q connectors/tests tests
 ```
 

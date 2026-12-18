@@ -17,7 +17,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import ledger
-from .init_cmd import default_store
+from .active_store import fallback_store
 from .redact import scrub
 
 THREADS_SQL = ("SELECT thread_id, updated_at FROM orchestration_v2_projection_threads "
@@ -67,6 +67,22 @@ def read_t3_recent_threads(db_path, *, days=5, now=None):
     return found
 
 
+def _project_roots(db):
+    tables = {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    for table in (t for t in PROJECT_TABLES if t in tables):
+        return dict(db.execute(f"SELECT project_id, workspace_root FROM {table}"))
+    return {}
+
+
+def read_project_roots(db_path):
+    """{T3 project id: workspace root}, read-only."""
+    db = _connect(db_path)
+    try:
+        return _project_roots(db)
+    finally:
+        db.close()
+
+
 def read_thread_projects(db_path, thread_ids):
     """{thread id: (workspace root or None, project id or None)} for the given T3 threads, titled or not, read-only."""
     ids = sorted(set(thread_ids))
@@ -74,11 +90,7 @@ def read_thread_projects(db_path, thread_ids):
         return {}
     db = _connect(db_path)
     try:
-        tables = {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-        roots = {}
-        for table in (t for t in PROJECT_TABLES if t in tables):
-            roots = dict(db.execute(f"SELECT project_id, workspace_root FROM {table}"))
-            break
+        roots = _project_roots(db)
         marks = ",".join("?" * len(ids))
         rows = db.execute("SELECT thread_id, project_id FROM orchestration_v2_projection_threads "
                           f"WHERE thread_id IN ({marks})", ids).fetchall()
@@ -89,7 +101,7 @@ def read_thread_projects(db_path, thread_ids):
 
 def canonical_owner_store(home=None, env=None):
     """The one writable owner store: $XDG_DATA_HOME/coldmemory/owner or ~/.local/share/coldmemory/owner."""
-    return default_store(home, env) / "owner"
+    return Path(fallback_store(home, env)) / "owner"
 
 
 def migrate_legacy_ledgers(sources, dest):
@@ -264,7 +276,11 @@ def ingest_t3_sqlite(db_path, out_turns_path, cursor_path, *, lookback_sec=300):
         known |= cursor["hooks"].keys()
         keyless.subtract(cursor["hooks"].values())
         rows = []
+        from .memory_control import policy, skip_capture
+        controls = policy(out_turns_path.parent)
         for when, thread_id, message_id, text in found:
+            if skip_capture(controls, text):
+                continue
             key = f"t3:{message_id}"
             hook_row = next((k for k in (_minute_key(text, when, m) for m in (0, -1, 1)) if keyless[k] > 0),
                             None) if +keyless else None

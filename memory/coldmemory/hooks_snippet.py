@@ -11,8 +11,15 @@ from pathlib import Path
 
 CLIENTS = (
     "claude-code", "claude-desktop", "t3-code", "t3code", "codex", "cursor", "windsurf", "opencode",
-    "cline", "goose", "antigravity", "openbot", "grok",
+    "cline", "goose", "antigravity", "openbot", "grok", "grokbot", "orca",
 )
+CLIENT_ALIASES = {
+    "t3_code": "t3code",
+    "open-bot": "openbot",
+    "open_bot": "openbot",
+    "grok-bot": "grokbot",
+    "grok_bot": "grokbot",
+}
 GROK_NOTE = ("# Grok CLI: paste into ~/.grok/config.toml (or ./.grok/config.toml), or use `grok mcp add`.\n"
              "# Grok loads ColdMemory's MCP initialize instructions natively. Its session, prompt and compact\n"
              "# hooks cannot inject model context, so there are no ColdMemory hooks for Grok.\n")
@@ -97,10 +104,18 @@ def antigravity_hooks(store, package_root=None, python=sys.executable, *, scope=
 
 
 def server_config(store, package_root=None, python=sys.executable, *, scope="private", trust_key=None,
-                  local_unsigned=False, tools=None):
+                  local_unsigned=False, tools=None, preset=None):
     """Build the stdio MCP server config shared by hooks_snippet and coldmemory init."""
     root = package_root or Path(__file__).resolve().parent.parent
-    args = ["-m", "coldmemory.mcp_server", *_store_args(store, scope, trust_key, local_unsigned)]
+    if preset is not None:
+        if preset != "openbot":
+            raise ValueError(f"unknown preset '{preset}'")
+        if scope != "private" or trust_key:
+            raise ValueError("--preset openbot only supports local unsigned private stores")
+        args = ["-m", "coldmemory.mcp_server", "--preset", "openbot",
+                "--store", str(Path(store).expanduser().absolute())]
+    else:
+        args = ["-m", "coldmemory.mcp_server", *_store_args(store, scope, trust_key, local_unsigned)]
     if tools:
         args += ["--tools", tools if isinstance(tools, str) else ",".join(tools)]
     return {"command": python, "args": args, "env": {"PYTHONPATH": str(root)}}
@@ -135,10 +150,16 @@ def opencode_server_config(server):
     return entry
 
 
+def _normalize_snippet_client(client):
+    key = client.strip().lower()
+    return CLIENT_ALIASES.get(key, key)
+
+
 def snippet(client, store, package_root=None, python=sys.executable, *, scope="private", trust_key=None,
-            local_unsigned=False, tools=None):
+            local_unsigned=False, tools=None, preset=None):
+    client = _normalize_snippet_client(client)
     server = server_config(store, package_root, python, scope=scope, trust_key=trust_key,
-                           local_unsigned=local_unsigned, tools=tools)
+                           local_unsigned=local_unsigned, tools=tools, preset=preset)
     if client == "claude-code":
         return f"claude mcp add-json --scope user coldmemory {shlex.quote(json.dumps(server))}"
     if client == "codex":
@@ -149,7 +170,7 @@ def snippet(client, store, package_root=None, python=sys.executable, *, scope="p
         return json.dumps({"name": "coldmemory", "server": server}, indent=2)
     if client == "opencode":
         return json.dumps({"mcp": {"coldmemory": opencode_server_config(server)}}, indent=2)
-    if client in ("claude-desktop", "cursor", "windsurf", "t3code", "cline", "antigravity"):
+    if client in ("claude-desktop", "cursor", "windsurf", "t3code", "cline", "antigravity", "grokbot", "orca"):
         return json.dumps({"mcpServers": {"coldmemory": server}}, indent=2)
     if client == "goose":
         cmd = shlex.join(["env", *(f"{k}={v}" for k, v in server["env"].items()), server["command"], *server["args"]])
@@ -168,8 +189,12 @@ def snippet(client, store, package_root=None, python=sys.executable, *, scope="p
 def main(argv=None):
     from .hook_cmd import default_store
 
+    valid_clients = (*CLIENTS, "hermes")
     parser = argparse.ArgumentParser(prog="coldmemory snippet", description=__doc__)
-    parser.add_argument("client", choices=(*CLIENTS, "hermes"))
+    parser.add_argument("client", nargs="?", metavar="CLIENT",
+                        help=f"client name: {', '.join(valid_clients)}")
+    parser.add_argument("--client", dest="client_flag", metavar="CLIENT",
+                        help="same as the positional CLIENT argument")
     parser.add_argument("--store", default=str(default_store()), help="default: %(default)s")
     parser.add_argument("--scope", default="private")
     parser.add_argument("--trust-key", metavar="SCOPE=PUBKEY")
@@ -182,8 +207,20 @@ def main(argv=None):
     parser.add_argument("--pre-compact", action="store_true",
                         help="with --push: also print the PreCompact hook that saves marked owner lines first")
     parser.add_argument("--tools", help="comma-separated MCP tools to serve (e.g. memory_ask)")
+    parser.add_argument("--preset", choices=("openbot",),
+                        help="openbot: emit --preset openbot (--local-unsigned --auto-save memory_ask,memory_remember)")
     args = parser.parse_args(argv)
+    if args.client and args.client_flag:
+        parser.error("pass either a positional client or --client, not both")
+    raw_client = args.client or args.client_flag
+    if not raw_client:
+        parser.error(f"choose a client ({', '.join(valid_clients)})")
+    args.client = _normalize_snippet_client(raw_client)
+    if args.client not in valid_clients:
+        parser.error(f"invalid choice: {raw_client!r} (choose from {', '.join(repr(c) for c in valid_clients)})")
     if args.client == "hermes":
+        if args.preset:
+            parser.error("--preset applies to MCP server snippets, not hermes")
         print(HERMES_NOTE)
         return
     if args.hooks and args.client != "claude-code":
@@ -196,9 +233,11 @@ def main(argv=None):
         parser.error("--pre-compact needs --push")
     if args.tools and (args.hooks or args.push):
         parser.error("--tools applies to MCP server snippets, not --hooks or --push")
+    if args.preset and (args.hooks or args.push):
+        parser.error("--preset applies to MCP server snippets, not --hooks or --push")
     make = (antigravity_hooks if args.push and args.client == "antigravity"
             else partial(push_hooks, pre_compact=args.pre_compact) if args.push else claude_hooks if args.hooks
-            else partial(snippet, args.client, tools=args.tools))
+            else partial(snippet, args.client, tools=args.tools, preset=args.preset))
     try:
         print(make(args.store, scope=args.scope, trust_key=args.trust_key, local_unsigned=args.local_unsigned))
     except ValueError as error:

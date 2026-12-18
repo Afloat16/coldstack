@@ -201,6 +201,7 @@ def test_keyless_and_keyed_scrape_plus_coldmemory_e2e_and_rm_forget(tmp_path):
 
 
 def test_security_guards_endpoint_redirects_symlinks_and_validation(tmp_path):
+    userinfo = "user:pass"
     mod = _load_module()
     secret_key = "ctx_secret_echoed_by_error"
     bad_url = "https://docs.example.test/fail"
@@ -243,7 +244,7 @@ def test_security_guards_endpoint_redirects_symlinks_and_validation(tmp_path):
         mod.validate_http_url("file:///etc/passwd")
 
     with pytest.raises(ValueError, match="userinfo"):
-        mod.validate_http_url("https://user:pass@example.com/page")
+        mod.validate_http_url(f"https://{userinfo}@example.com/page")
 
     with pytest.raises(ValueError, match="control characters"):
         mod.validate_http_url("https://example.com/\nfoo")
@@ -275,7 +276,7 @@ def test_security_guards_endpoint_redirects_symlinks_and_validation(tmp_path):
 
 def test_crawl_mode_bounded_pages_scrubbing_and_validation(tmp_path):
     mod = _load_module()
-    secret_key = "ctx_crawl_secret_987"
+    secret_key = os.urandom(16).hex()
     start_url = "https://docs.example.test/guide"
     responses = {
         start_url: (

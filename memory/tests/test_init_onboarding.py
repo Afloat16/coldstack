@@ -77,7 +77,7 @@ def _rpc(server_cfg, messages, env):
     return [json.loads(line) for line in done.stdout.splitlines() if line.strip()]
 
 
-def test_pyproject_metadata_and_fresh_user_install(tmp_path):
+def test_pyproject_metadata_and_fresh_user_install(tmp_path, offline_build_env):
     meta = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert meta["build-system"]["requires"] == ["setuptools>=70.1"]
     project = meta["project"]
@@ -116,7 +116,7 @@ def test_pyproject_metadata_and_fresh_user_install(tmp_path):
     import shutil
     src_copy = tmp_path / "src-copy"
     src_copy.mkdir()
-    for rel_file in ("pyproject.toml", "README.md", "LICENSE",
+    for rel_file in ("setup.py", "pyproject.toml", "README.md", "LICENSE",
                      "skills/coldmemory/SKILL.md",
                      "integrations/hermes/coldmemory/__init__.py",
                      "integrations/hermes/coldmemory/plugin.yaml"):
@@ -130,7 +130,7 @@ def test_pyproject_metadata_and_fresh_user_install(tmp_path):
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
     )
     edit_venv = tmp_path / "edit-venv"
-    subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", str(edit_venv)], check=True, timeout=60)
+    offline_build_env(edit_venv)
     edit_install = subprocess.run(
         [str(edit_venv / "bin" / "python3"), "-m", "pip", "install", "--no-build-isolation", "--no-deps", "-e", str(src_copy)],
         capture_output=True, text=True, timeout=120,
@@ -147,7 +147,7 @@ def test_pyproject_metadata_and_fresh_user_install(tmp_path):
     vault = _make_vault(home, "notes-vault")
     venv = tmp_path / "venv"
 
-    subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", str(venv)], check=True, timeout=60)
+    offline_build_env(venv)
     install = subprocess.run(
         [str(venv / "bin" / "python3"), "-m", "pip", "install", "--no-build-isolation", "--no-deps", "--no-compile", str(src_copy)],
         capture_output=True,

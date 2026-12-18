@@ -30,15 +30,20 @@ def saved_links(store):
 
 def article_urls(raw_urls):
     """Canonical, deduplicated article URLs in input order, without media files or social posts."""
-    from .seen_links import canonicalize_url, extract_urls
+    from .seen_links import OPENERS, canonicalize_url, extract_urls
 
     found = []
     for raw in raw_urls:
         for url in extract_urls(raw) or [raw]:
-            url = canonicalize_url(url)
-            if not url or url in found:
+            try:
+                url = canonicalize_url(url)
+                if not url or url in found:
+                    continue
+                parts = urlsplit(url)
+            except ValueError:
                 continue
-            parts = urlsplit(url)
+            if any(parts.path.count(closer) > parts.path.count(opener) for closer, opener in OPENERS.items()):
+                continue
             host = parts.hostname.removeprefix("www.")
             if host in SKIP_HOSTS or parts.path.lower().endswith(SKIP_EXTS):
                 continue
@@ -75,8 +80,9 @@ def _note(url, markdown, meta):
                                           url))[:200]
     fetched = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
     heading = "" if body.startswith("# ") else f"# {title}\n\n"
+    source = f"markdown_source: {json.dumps(meta['markdown_source'])}\n" if meta.get("markdown_source") else ""
     return (f"---\ntitle: {json.dumps(title)}\nsource_url: {json.dumps(url)}\nfetched_at: {json.dumps(fetched)}\n"
-            f"source_tool: context.dev\nstatus: current\ntags: [synced-links, context-dev]\n---\n{heading}{body}\n")
+            f"source_tool: context.dev\n{source}status: current\ntags: [synced-links, context-dev]\n---\n{heading}{body}\n")
 
 
 def _write(path, text, replace):
@@ -91,7 +97,7 @@ def _write(path, text, replace):
         os.replace(tmp, path)
 
 
-def sync(store, urls, out, client, *, keyless=False, force=False):
+def sync(store, urls, out, client, *, keyless=False, force=False, limit=None):
     """Fetch each URL into a note under out. Returns {"written", "skipped", "failed"} lists."""
     from .ledger import book
     from .write_receipts import record
@@ -102,11 +108,15 @@ def sync(store, urls, out, client, *, keyless=False, force=False):
     _ensure_private_store(store)
     out.mkdir(mode=0o700, parents=True, exist_ok=True)
     for url in urls:
+        if limit == 0:
+            break
         path = note_path(out, url)
         exists = path.exists() or path.is_symlink()
         if exists and not force:
             done["skipped"].append(url)
             continue
+        if limit is not None:
+            limit -= 1
         try:
             if exists and (path.is_symlink() or not _ours(path, url)):
                 raise ValueError(f"{path.name} exists and was not written by sync-links; left it alone")
@@ -114,7 +124,10 @@ def sync(store, urls, out, client, *, keyless=False, force=False):
         except Exception as error:
             from .redact import scrub
 
-            done["failed"].append({"url": url, "reason": scrub(str(error))[:300]})
+            failure = {"url": url, "reason": scrub(str(error))[:300]}
+            if getattr(error, "final_url", None):
+                failure["final_url"] = scrub(error.final_url)[:2000]
+            done["failed"].append(failure)
             record(folder, "sync_link", url, "failed", str(error))
             continue
         done["written"].append(str(path))
@@ -147,7 +160,7 @@ def run(args):
     base = args.api_base.rstrip("/") if args.api_base else None
     client = (ContextApiClient(api_base=f"{base}/v1", reader_base=f"{base}/r", allow_loopback_http=True) if base
               else ContextApiClient())
-    done = sync(store, urls, out, client, keyless=args.keyless, force=args.force)
+    done = sync(store, urls, out, client, keyless=args.keyless, force=args.force, limit=args.limit)
     if not args.no_reindex and (done["written"] or any(out.glob("*.md"))):
         done["indexed_notes"] = reindex(store, out)
     if args.json:
@@ -163,6 +176,15 @@ def run(args):
     return 1 if done["failed"] else 0
 
 
+def _positive_limit(value):
+    import argparse
+
+    limit = int(value)
+    if limit <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return limit
+
+
 def register(commands):
     import argparse
 
@@ -174,6 +196,7 @@ def register(commands):
     sub.add_argument("--store", default=str(default_store()), help=f"default: {default_store()}")
     sub.add_argument("--url", action="append", default=[], help="a link to sync (repeatable)")
     sub.add_argument("--from-file", help="sync every link found in this text file")
+    sub.add_argument("--limit", type=_positive_limit, help="maximum number of links to attempt this run")
     sub.add_argument("--out", help="notes folder (default: STORE/synced-links)")
     sub.add_argument("--keyless", action="store_true", help="use the free keyless reader instead of the API")
     sub.add_argument("--force", action="store_true", help="fetch links that were already synced again")

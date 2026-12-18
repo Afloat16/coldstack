@@ -43,6 +43,8 @@ _MAX_LOCATION_LEN = 160
 _MAX_SEGMENT_LEN = 64
 _INVISIBLE_UNICODE_RE = re.compile(
     r"[\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff\U000e0000-\U000e007f]"
+    r"|(?<=[\ufe00-\ufe0f\U000e0100-\U000e01ef\x00-\x22\x24-\x29\x2b-\x2f\x3a-\x7f])"
+    r"[\ufe00-\ufe0f\U000e0100-\U000e01ef]"
 )
 _CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _ANSI_ESC_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")

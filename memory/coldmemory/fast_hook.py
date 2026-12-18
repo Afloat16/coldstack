@@ -8,6 +8,10 @@ import sys
 def main():
     argv = sys.argv[1:]
     raw = sys.stdin.buffer.read()
+    if not any(arg == '--store' or arg.startswith('--store=') for arg in argv):
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        import importlib
+        argv = ['--store', importlib.import_module('coldmemory.active_store').resolve(), *argv]
     try:
         store = argv[argv.index('--store') + 1]
         root = os.path.join(os.path.realpath(os.path.expanduser(store)), '_ledger', 'private')
@@ -19,8 +23,9 @@ def main():
         env = b'\0'.join(os.fsencode(key + '=' + os.environ[key]) for key in ('CODEX_THREAD_ID', 'CODEX_SESSION_ID', 'COLDMEMORY_NO_USAGE_LOG', 'XDG_STATE_HOME', 'TZ', 'COLDMEMORY_CLEAN_SLATE') if key in os.environ)
         client = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
         try:
-            client.settimeout(.02)
+            client.settimeout(.2)
             client.connect(address)
+            client.settimeout(min(.5, float(argv[argv.index('--deadline') + 1])) if '--deadline' in argv else .5)
             client.sendall(f'CMHOOK2 {len(args)} {len(raw)} {len(env)}\n'.encode() + args + raw + env)
             response = b''
             while len(response) <= 1048576:
@@ -42,11 +47,25 @@ def main():
             client.close()
     except (OSError, ValueError, IndexError, AttributeError):
         pass
-    import subprocess
+    return run_in_process(argv, raw)
+
+
+def run_in_process(argv, raw):
+    """No watcher answered: run the full hook in this interpreter instead of paying for a second one."""
+    import importlib
+    import io
+    import site
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    bootstrap = 'import sys; sys.path.insert(0, sys.argv.pop(1)); from coldmemory.__main__ import main; main()'
-    env = dict(os.environ, PYTHONPATH=root)
-    return subprocess.run([sys.executable, '-I', '-c', bootstrap, root, 'hook', *argv], input=raw, env=env).returncode
+    site.main()
+    sys.path.insert(0, root)
+    os.environ['PYTHONPATH'] = root
+    sys.stdin = io.StringIO(raw.decode(sys.stdin.encoding or 'utf-8', sys.stdin.errors or 'strict'))
+    hook_cmd = importlib.import_module('coldmemory.hook_cmd')
+    hook_cmd.watch_socket_tried = True
+    try:
+        return hook_cmd.main(argv) or 0
+    finally:
+        hook_cmd.watch_socket_tried = False
 
 
 if __name__ == '__main__':

@@ -1453,11 +1453,11 @@ def test_surgical_empty_bundle_retirement_preserves_queue_jsonl_and_ignores_unre
 def test_oversized_note_above_1mib_is_bounded_with_warning_and_still_indexed(tmp_path):
     from coldmemory import ingest
 
-    assert notion_sync.MAX_NOTE_BYTES == ingest.MAX_BYTES
+    assert notion_sync.MAX_NOTE_BYTES <= ingest.MAX_BYTES
 
     pid = "99994444999944449999444499994444"
     giant_text = ("Alpha beta gamma delta line for size cap check.\n" * 24000)
-    assert len(giant_text.encode("utf-8")) > ingest.MAX_BYTES
+    assert len(giant_text.encode("utf-8")) > notion_sync.MAX_NOTE_BYTES
 
     def handler(call):
         if call["path"].endswith("/search"):
@@ -1478,7 +1478,7 @@ def test_oversized_note_above_1mib_is_bounded_with_warning_and_still_indexed(tmp
     assert "truncated" in res["warnings"][0]
     note_file = mirror / f"giant-page {pid}.md"
     assert note_file.is_file()
-    assert note_file.stat().st_size <= ingest.MAX_BYTES
+    assert note_file.stat().st_size <= notion_sync.MAX_NOTE_BYTES
     assert "[Truncated:" in note_file.read_text(encoding="utf-8")
 
     # Confirm real ColdMemory ingest indexes the bounded file instead of dropping it

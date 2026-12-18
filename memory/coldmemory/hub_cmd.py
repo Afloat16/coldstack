@@ -97,6 +97,13 @@ def flush(args):
     return _with_client(args, run)
 
 
+def _port(text):
+    import argparse
+    if not text.isdigit() or int(text) > 65535:
+        raise argparse.ArgumentTypeError(f'{text!r} is not a port; use a number from 0 to 65535')
+    return int(text)
+
+
 def register(commands):
     hub = commands.add_parser('hub', help='share one store with other devices over an authenticated local hub')
     actions = hub.add_subparsers(dest='hub_command', required=True)
@@ -105,7 +112,7 @@ def register(commands):
     sub.set_defaults(run=serve)
     sub.add_argument('--store', required=True)
     sub.add_argument('--host', default='127.0.0.1')
-    sub.add_argument('--port', type=int, default=8765)
+    sub.add_argument('--port', type=_port, default=8765, help='0-65535 (default: 8765)')
     sub.add_argument('--owner-token-env', default='COLDMEMORY_HUB_OWNER_TOKEN')
     sub.add_argument('--agent-token-env', default='COLDMEMORY_HUB_AGENT_TOKEN')
 

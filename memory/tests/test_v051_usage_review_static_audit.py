@@ -94,6 +94,7 @@ def test_usage_extract_citations_and_roundtrip(tmp_path, monkeypatch):
 
 
 def test_usage_symlink_refusal_rotation_and_cli_clear(tmp_path, monkeypatch):
+    monkeypatch.delenv("COLDMEMORY_NO_USAGE_LOG", raising=False)
     real_target = tmp_path / "real.jsonl"
     real_target.write_text("", encoding="utf-8")
     link = tmp_path / "link.jsonl"
@@ -134,7 +135,8 @@ def test_usage_symlink_refusal_rotation_and_cli_clear(tmp_path, monkeypatch):
     assert not rot_log.exists()
 
 
-def test_garden_usage_cold_stale_and_active_keeper_protection(tmp_path):
+def test_garden_usage_cold_stale_and_active_keeper_protection(tmp_path, monkeypatch):
+    monkeypatch.delenv("COLDMEMORY_NO_USAGE_LOG", raising=False)
     store, vault, _bundle = _make_store_and_vault(tmp_path)
     # Add a warning (broken wikilink) to active note arch.md AND make old-draft.md 60 days old.
     (vault / "arch.md").write_text(
@@ -447,7 +449,7 @@ def test_round1_review_fixes_nonblocking_rotation_sync_symlinks_and_flags(tmp_pa
     p1 = spec.record_note(store, "notes", "Policy One", "Use port 5432.", sources)
     p2 = spec.record_note(store, "notes", "Policy Two", "Use port 6432.", sources)
     spec.approve(store, "notes", p1)
-    compiled = spec.compile_bundle(store, "notes", [Source("obsidian", "vault", str(vault))], "private")
+    compiled = spec.compile_bundle(store, "notes", [Source("obsidian", "vault", str(vault))], "private", training=True)
     spec.activate(store, "notes", compiled.revision)
     corpus = Corpus([Source("obsidian", "vault", str(vault))])
     corpus.refresh()
@@ -506,6 +508,7 @@ def test_round1_review_fixes_nonblocking_rotation_sync_symlinks_and_flags(tmp_pa
 
 
 def test_round2_review_fixes_compacted_hook_server_filter_clear_and_skip_rotate(tmp_path, monkeypatch):
+    monkeypatch.delenv("COLDMEMORY_NO_USAGE_LOG", raising=False)
     from coldmemory import push
 
     # 1. push._archive_quotes resolves compacted relative refs against "Paths are relative to <base>"

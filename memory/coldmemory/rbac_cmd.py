@@ -4,6 +4,7 @@ import json
 import sys
 
 from . import rbac
+from . import plain_error
 
 
 def _policy(args):
@@ -61,7 +62,7 @@ def main(argv=None):
     try:
         return args.run(args)
     except (OSError, rbac.AccessDeniedError) as error:
-        sys.stderr.write(f"coldmemory: {error}\n")
+        sys.stderr.write(f"coldmemory: {plain_error(error)}\n")
         return 2
 
 

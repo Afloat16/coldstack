@@ -74,7 +74,8 @@ class Client:
     """A small MCP client that talks to the real server process."""
 
     def __init__(self, store, *options, env=None):
-        env = (os.environ if env is None else env) | {"PYTHONPATH": str(PROJECT), "PYTHONDONTWRITEBYTECODE": "1"}
+        env = {"COLDMEMORY_NO_USAGE_LOG": "1"} | dict(os.environ if env is None else env)
+        env |= {"PYTHONPATH": str(PROJECT), "PYTHONDONTWRITEBYTECODE": "1"}
         self.process = subprocess.Popen(
             [sys.executable, "-m", "coldmemory.mcp_server", "--store", str(store), "--local-unsigned", *options],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
@@ -209,7 +210,7 @@ def run():
     with tempfile.TemporaryDirectory() as work:
         root, specs = materialize(work)
         store = Path(work) / "store"
-        bundle = compile_bundle(store, "company", [parse_source(s) for s in specs])
+        bundle = compile_bundle(store, "company", [parse_source(s) for s in specs], training=True)
         compiled = "\n".join(p.read_text() for p in sorted(bundle.path.iterdir()))
 
         texts = [(str(path), path.read_text()) for path in documents(root)]

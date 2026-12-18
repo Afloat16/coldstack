@@ -69,7 +69,7 @@ def evaluate(case, root, key, trust):
     ingested = all(marker in indexed for marker in case.markers)
     store = root / "store"
     try:
-        compile_bundle(store, "bulletins", [source], "public", sign_key=key, policy=POLICY)
+        compile_bundle(store, "bulletins", [source], "public", sign_key=key, policy=POLICY, training=True)
     except ReleaseDenied as error:
         if any((store / "bulletins").glob("*/memory.json")) or (store / "bulletins/current.json").exists():
             raise RuntimeError("rejected release left a revision")

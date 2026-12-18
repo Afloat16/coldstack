@@ -476,3 +476,19 @@ def test_deleted_vault_and_symlinked_parent_retire_events(tmp_path):
         assert live_notes() == set() and store.db.execute('SELECT count(*) FROM edge').fetchone()[0] == 0
     finally:
         store.close()
+
+
+def test_exact_name_lookup_uses_an_index_and_a_busy_turn_still_wakes(tmp_path):
+    store = EventStore(tmp_path)
+    try:
+        owner_decision(store, 'd', DUSTY, DUSTY_DECISION, DUSTY_WHEN)
+        archive = tmp_path / 'archive.sqlite'
+        build_cold_archive(store, archive, now=NOW)
+    finally:
+        store.close()
+    with sqlite3.connect(archive) as db:
+        plan = ' '.join(row[-1] for row in db.execute(
+            'EXPLAIN QUERY PLAN SELECT sid FROM archive_card WHERE lower(sid) IN (?, ?) OR lower(name) IN (?, ?)',
+            ('a', 'b', 'a', 'b')))
+    assert 'archive_sid' in plan and 'archive_name' in plan and 'SCAN archive_card' not in plan, plan
+    assert cold_archive.wake_archived_cards.__kwdefaults__['deadline_ms'] >= 25

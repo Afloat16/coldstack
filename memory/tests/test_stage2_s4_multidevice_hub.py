@@ -501,3 +501,35 @@ def test_malformed_request_target_returns_400_json(hub):
     head, body = response.split(b'\r\n\r\n', 1)
     assert head.startswith(b'HTTP/1.0 400') and json.loads(body)['ok'] is False
     assert raw(hub, 'GET', '/v1/health')[0] == 200
+
+
+def test_owner_policy_and_chat_with_identical_privacy_wording(hub, tmp_path):
+    phone = HubClient(hub.url, OWNER, 'phone', tmp_path / 'owner')
+    text = 'Do not save this.'
+    policy = owner('policy', 'logging', text)
+    message = dict(policy, native_id='chat', kind='message')
+    assert phone.send_events([message, policy])['added'] == 1
+    assert [event['native_id'] for event in all_events(phone)] == ['policy']
+
+
+def test_private_owner_message_never_reaches_the_witness_writer(hub, tmp_path, monkeypatch):
+    from coldmemory import hub_server
+
+    written = []
+    original = hub_server._owner_witness
+
+    def record(event, folder):
+        written.append(event['native_id'])
+        return original(event, folder)
+
+    monkeypatch.setattr(hub_server, '_owner_witness', record)
+    phone = HubClient(hub.url, OWNER, 'phone', tmp_path / 'owner')
+    private = dict(owner('secret', 'logging', 'Keep this off the record. My address is Birch Lane.'),
+                   kind='message')
+    public = owner('policy', 'logging', 'Use the offline log.')
+    assert phone.send_events([private])['added'] == 0
+    assert list(hub.owner_dir.iterdir()) == []
+    assert phone.send_events([private, public])['added'] == 1
+    assert written == ['policy']
+    assert [path.read_text() for path in hub.owner_dir.iterdir()] == [public['text']]
+    assert [event['native_id'] for event in all_events(phone)] == ['policy']

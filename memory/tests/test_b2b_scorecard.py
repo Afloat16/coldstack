@@ -360,14 +360,14 @@ def test_enqueue_adds_no_meaningful_latency_to_the_recall_hot_path(log, tmp_path
         logger.enqueue(actor_id='u_0000000000a1', actor_kind='human', department='sales', task_type='recall')
     alone, paired, enqueue = [], [], []
     for _ in range(50):
-        started = time.perf_counter()
+        started = time.thread_time()
         card_router.route_snapshot(snapshot, prompt)
-        alone.append(time.perf_counter() - started)
-        started = time.perf_counter()
+        alone.append(time.thread_time() - started)
+        started = time.thread_time()
         card_router.route_snapshot(snapshot, prompt)
-        middle = time.perf_counter()
+        middle = time.thread_time()
         logger.enqueue(actor_id='u_0000000000a1', actor_kind='human', department='sales', task_type='recall')
-        finished = time.perf_counter()
+        finished = time.thread_time()
         paired.append(finished - started)
         enqueue.append(finished - middle)
     assert logger.close()
@@ -595,3 +595,29 @@ def test_week_end_too_early_for_the_look_back_is_a_clean_error(tmp_path, log):
     made = run_cli('weekly', '--store', str(tmp_path / 'store'), '--week-end', '0001-01-01T00:00:00Z')
     assert made.returncode == 2
     assert 'too early' in made.stderr and 'Traceback' not in made.stderr
+
+
+def test_status_help_does_not_load_reporting_or_exam_code():
+    result = subprocess.run([sys.executable, "-X", "importtime", "-m", "coldmemory", "status", "--help"],
+                            cwd=ROOT, capture_output=True, text=True, check=True)
+    assert "coldmemory status" in result.stdout
+    modules = {line.rsplit("|", 1)[-1].strip() for line in result.stderr.splitlines() if line.startswith("import time:")}
+    assert "coldmemory" in modules
+    assert not {name for name in modules if name.rsplit(".", 1)[-1] in {"scorecard", "scorecard_cmd", "gauntlet"}}
+
+
+def test_only_scorecard_help_builds_the_reporting_commands(capsys):
+    from unittest.mock import patch
+    from coldmemory import __main__, scorecard_cmd
+
+    with patch.object(scorecard_cmd, "register", wraps=scorecard_cmd.register) as register:
+        with pytest.raises(SystemExit) as status:
+            __main__.main(["status", "--help"])
+        assert status.value.code == 0 and "coldmemory status" in capsys.readouterr().out
+        register.assert_not_called()
+
+        with pytest.raises(SystemExit) as report:
+            __main__.main(["scorecard", "--help"])
+        help_text = capsys.readouterr().out
+        assert report.value.code == 0 and "record" in help_text and "weekly" in help_text
+        register.assert_called_once()

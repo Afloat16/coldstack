@@ -401,10 +401,8 @@ class HubServer:
                     elif row['text'] != scrub(event['text']):
                         raise HubError(409, 'native_id %s revision %s already stored with different text'
                                        % (event['native_id'], event['revision']))
-                spans = [_owner_witness(event, self.owner_dir) for event in fresh
-                         if event['tier'] == ProvenanceTier.T0_OWNER]
                 try:
-                    added = store.checkpoint(feed, fresh, spans)
+                    added = store.checkpoint(feed, fresh, owner_witness=lambda event: _owner_witness(event, self.owner_dir))
                 except ValueError as error:
                     raise HubError(403, str(error))
                 if added:

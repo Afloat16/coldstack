@@ -19,6 +19,8 @@ LISTED = re.compile(r'^\s*(?:[-*+]\s+|\d+[.)]\s+)\S')
 INLINE_CODE = re.compile(r'(`+)(?!`)(?:(?!\1)(?!\n[ \t]*\n)[\s\S])*?\1(?!`)')
 MOC_NAME = re.compile(r'\b(?:moc|index|map of contents?)\b', re.I)
 SUMMARY_LIMIT = 12
+HUMAN = {'human', 'owner_attested_written'}
+AGENT = {'agent', 'assistant', 'ai'}
 
 
 def _hash(value):
@@ -96,6 +98,16 @@ def _as_list(value):
     return [part for part in re.split(r'[,\s]+', str(value)) if part]
 
 
+def authorship(frontmatter):
+    """'human' or 'agent' only when the note declares it without contradiction, else 'unknown'. Never the owner."""
+    declared = str(frontmatter.get('authorship') or '').strip().casefold()
+    tool = ' '.join(_as_list(frontmatter.get('generator', [])) + _as_list(frontmatter.get('created_by', []))).casefold()
+    says_agent = declared in AGENT or bool(_as_list(frontmatter.get('agent', []))) or 'obsidian-skills' in tool
+    if declared in HUMAN and not says_agent:
+        return 'human'
+    return 'agent' if says_agent and declared in AGENT | {''} else 'unknown'
+
+
 def parse_obsidian_note(text):
     lines = [line.rstrip('\r') for line in text.split('\n')]
     frontmatter, body_start = _frontmatter(lines)
@@ -168,7 +180,8 @@ def _note_events(fid, root, path, raw):
         digest = _hash(line_raw)
         native = relative + ':' + str(item['line'])
         ref = dict(probe=True, source='obsidian', stream_id=stream, source_root=str(root), note=relative,
-                   title=note['title'], tags=note['tags'], aliases=note['aliases'], moc=moc)
+                   title=note['title'], tags=note['tags'], aliases=note['aliases'], moc=moc,
+                   authorship=authorship(note['frontmatter']))
         lo = offsets[item['line'] - 1]
         revision = _hash(json.dumps(['obsidian-v1', digest, lo, lo + len(line_raw), item['line'], ref],
                                     sort_keys=True).encode())

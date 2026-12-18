@@ -5,6 +5,7 @@ import json
 import os
 import sqlite3
 import stat
+import threading
 import time
 from pathlib import Path
 
@@ -21,6 +22,9 @@ _SCHEMA = '''CREATE TABLE IF NOT EXISTS hunt (
     PRIMARY KEY (topic_terms_json, resolved_path, line_lo))'''
 MAX_ROWS = 10000
 MAX_READ = 4 << 20
+_ROWS = {}
+_FILLING = {}
+_LATE = object()
 
 
 def _late(deadline):
@@ -83,28 +87,25 @@ def lookup_hints(db_path, prompt, *, limit=None, deadline=None):
     wait_ms = 5 if deadline is None else min(5, int((deadline - time.monotonic()) * 1000))
     if wait_ms <= 0:
         return []
-    rows = []
     try:
-        db = sqlite3.connect(path.absolute().as_uri() + '?mode=ro', uri=True, timeout=wait_ms / 1000)
-        try:
-            db.execute(f'PRAGMA busy_timeout = {wait_ms}')
-            for row in db.execute('SELECT topic_terms_json, resolved_path, line_lo, hits, snippet_sha256 FROM hunt '
-                                  'ORDER BY rowid DESC LIMIT ?', (MAX_ROWS,)):
-                if _late(deadline):
-                    return []
-                rows.append(row)
-        finally:
-            db.close()
-    except sqlite3.Error:
+        info = path.stat()
+    except OSError:
         return []
+    identity = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+    cached = _ROWS.get(str(path))
+    fresh = cached and cached[0] == identity
+    rows = cached[1] if fresh else _read_rows(path, wait_ms, deadline)
+    if rows is _LATE:
+        _fill_later(path, identity, wait_ms)
+        return []
+    if rows is None:
+        return []
+    if not fresh:
+        _keep(path, identity, rows)
     found = {}
-    for terms_json, resolved, line_lo, hits, snippet_sha256 in rows:
+    for terms, resolved, line_lo, hits, snippet_sha256 in rows:
         if _late(deadline):
             return []
-        try:
-            terms = set(json.loads(terms_json))
-        except (TypeError, ValueError):
-            continue
         overlap = len(query & terms)
         if not overlap or overlap * 2 < len(terms):
             continue
@@ -121,6 +122,51 @@ def lookup_hints(db_path, prompt, *, limit=None, deadline=None):
         if _regular_file(match['path']):
             matches.append(match)
     return matches if limit is None else matches[:limit]
+
+
+def _keep(path, identity, rows):
+    if len(_ROWS) >= 8:
+        _ROWS.clear()
+    _ROWS[str(path)] = (identity, rows)
+
+
+def _fill_later(path, identity, wait_ms):
+    """A read that ran past the prompt's deadline finishes on a background thread, so a warm process fills the
+    cache once instead of starting over on every prompt."""
+    running = _FILLING.get(str(path))
+    if running and running.is_alive():
+        return
+
+    def fill():
+        rows = _read_rows(path, wait_ms)
+        if rows is not None:
+            _keep(path, identity, rows)
+
+    _FILLING[str(path)] = thread = threading.Thread(target=fill, daemon=True)
+    thread.start()
+
+
+def _read_rows(path, wait_ms, deadline=None):
+    """Every learned pointer with its topic words parsed, newest first, None when locked or damaged, or _LATE
+    when the deadline passes first."""
+    rows = []
+    try:
+        db = sqlite3.connect(path.absolute().as_uri() + '?mode=ro', uri=True, timeout=wait_ms / 1000)
+        try:
+            db.execute(f'PRAGMA busy_timeout = {wait_ms}')
+            for terms_json, *rest in db.execute('SELECT topic_terms_json, resolved_path, line_lo, hits, snippet_sha256 '
+                                                'FROM hunt ORDER BY rowid DESC LIMIT ?', (MAX_ROWS,)):
+                if deadline is not None and _late(deadline):
+                    return _LATE
+                try:
+                    rows.append((frozenset(json.loads(terms_json)), *rest))
+                except (TypeError, ValueError):
+                    continue
+        finally:
+            db.close()
+    except sqlite3.Error:
+        return None
+    return rows
 
 
 def _read_line(path, line_lo, deadline=None):
@@ -176,6 +222,8 @@ def learn_line(store_root, prompt, path, line_lo, scope='private'):
         text = _read_line(absolute, int(line_lo)) if _regular_file(path) and int(line_lo) >= 1 else None
     except (OSError, UnicodeError):
         text = None
+    if text is None and not os.path.isfile(absolute):
+        raise ValueError(f'{path} is not a file; pass the note file that answered the question')
     if text is None:
         raise ValueError(f'{path} has no line {line_lo}')
     return record_missed_hunt(store_root, scope, prompt, path, line_lo=line_lo, snippet=text)

@@ -51,7 +51,7 @@ def _reference_scan(engine, query, limit, reference_date=None):
     scores = defaultdict(float)
     note_bonus = defaultdict(float)
     hint = parse_temporal_hint(query, reference_date or engine._max_date_str)
-    present, weights, _ = engine._expand_query(set(terms(query)))
+    present, weights, _ = engine._expand_query(set(terms(query)), query)
     for term, weight in zip(present, weights):
         for doc, count in zip(*engine.postings[term]):
             size = engine.docs[doc][2] / engine.average
@@ -765,6 +765,7 @@ def test_stale_note_read_during_index_rebuild_retries_and_preserves_corpus(tmp_p
             return orig_get(note)
 
         monkeypatch.setattr(eng._disk_index.lines_cache, "get", flaky_get)
+        monkeypatch.setattr(eng, "_index_changes", lambda: False)
 
         ans = server.memory_ask("What port does Alpha run on?")
         assert injected["count"] == 1
@@ -2450,3 +2451,108 @@ def test_brief_candidates_report_a_corrupt_source_idx_as_index_invalid(tmp_path,
             _index_rules(idx)
     finally:
         idx.close()
+
+
+def test_large_local_index_ask_recall_and_mcp_skip_vault_walk(tmp_path, monkeypatch, capsys):
+    import time
+    from coldmemory import __main__, recall_cmd
+
+    monkeypatch.delenv("COLDMEMORY_WALK_SECONDS", raising=False)
+    files = {f"{i}.md": f"# Deployment {i}\nRelease checklist." for i in range(2000)}
+    files["fix.md"] = "Correction: Launch on Tuesday."
+    files["rules.md"] = "# Rules\n- Partner Harness and ColdVoice are active."
+    source, vault = _make_vault(tmp_path, files)
+    store = tmp_path / "store"
+    bundle = spec.compile_bundle(store, "local", [source])
+    spec.warm_index(bundle)
+    (vault / "1.md").write_text("An unrelated edit.", encoding="utf-8")
+    query = "What is the current state of Partner Harness and ColdVoice?"
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("indexed query walked the vault or rebuilt the index")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Corpus, "_refresh_disk", unexpected)
+        patch.setattr(DiskEngine, "_index", unexpected)
+        __main__.main(["ask", "--store", str(store), query])
+        assert "ColdVoice are active" in capsys.readouterr().out
+        assert recall_cmd.recall(query, store=store)["matched"]
+        server = Server(store, local_unsigned=True, tools=["memory_ask", "memory_locate", "memory_brief"])
+        for name, args, expected in [
+            ("memory_ask", {"query": query}, "ColdVoice are active"),
+            ("memory_locate", {"topic": "ColdVoice"}, "rules.md"),
+            ("memory_brief", {}, "ColdVoice are active"),
+        ]:
+            start = time.perf_counter()
+            result = server.dispatch("tools/call", {"name": name, "arguments": args})
+            assert not result["isError"] and expected in result["content"][0]["text"]
+            assert time.perf_counter() - start < 1
+    (vault / "fix.md").write_text("Correction: Launch on Friday.", encoding="utf-8")
+    assert "ColdVoice are active" in server.memory_ask(query)
+    (vault / "fix.md").unlink()
+    assert "ColdVoice are active" in Server(store, local_unsigned=True).memory_ask(query)
+    (vault / "rules.md").write_text("An unrelated replacement.", encoding="utf-8")
+    assert "ColdVoice are active" not in server.memory_ask(query)
+    (vault / "rules.md").write_text(files["rules.md"], encoding="utf-8")
+    spec.warm_index(bundle)
+    assert "ColdVoice are active" in server.memory_ask(query)
+    (vault / "rules.md").unlink()
+    assert "ColdVoice are active" not in server.memory_ask(query)
+    monkeypatch.setattr(Corpus, "_refresh_disk", unexpected)
+    assert "ColdVoice are active" not in server.memory_ask(query)
+
+
+def test_indexed_record_detail_survives_unsynced_edit_and_removal(tmp_path, monkeypatch):
+    monkeypatch.delenv("COLDMEMORY_WALK_SECONDS", raising=False)
+    files = {f"{i}.md": f"# Checklist {i}\nRelease checklist." for i in range(2000)}
+    files["Amber Kiln.md"] = "# Amber Kiln\n\nType: studio\nTown: Leith\n\nAmber Kiln fires twice a week.\n"
+    files["schedule.md"] = "# Schedule\n\nAmber Kiln fires daily.\n"
+    source, vault = _make_vault(tmp_path, files)
+    store = tmp_path / "store"
+    spec.warm_index(spec.compile_bundle(store, "local", [source]))
+    schedule = vault / "schedule.md"
+    for replacement in ("# Schedule\n\nNo current entry.\n", None):
+        if replacement is None:
+            schedule.unlink()
+        else:
+            schedule.write_text(replacement, encoding="utf-8")
+        answer = Server(store, local_unsigned=True).memory_ask("How often does Amber Kiln fire?")
+        assert "twice a week" in answer and "fires daily" not in answer, answer
+
+
+def test_indexed_record_uses_edited_update_instead_of_obsolete_field(tmp_path, monkeypatch):
+    monkeypatch.delenv("COLDMEMORY_WALK_SECONDS", raising=False)
+    files = {f"{i}.md": f"# Checklist {i}\nRelease checklist." for i in range(2000)}
+    files["Studios/Cold Clay.md"] = "# Cold Clay\n\nType: studio\nGlaze: Celadon\n"
+    update = "Log/2026-05-02.md"
+    files[update] = "---\ndate: 2026-05-02\nglaze: Tenmoku\n---\n# Cold Clay update\n\nCold Clay switched glaze.\n"
+    source, vault = _make_vault(tmp_path, files)
+    store = tmp_path / "store"
+    spec.warm_index(spec.compile_bundle(store, "local", [source]))
+    server = Server(store, local_unsigned=True)
+    for value in ("Shino", "Oribe"):
+        (vault / update).write_text(files[update].replace("Tenmoku", value), encoding="utf-8")
+        answer = server.memory_ask("What glaze does Cold Clay use?")
+        assert value in answer and "replaces glaze: Celadon" in answer and "Tenmoku" not in answer, answer
+
+
+def test_decide_tool_requires_opt_in_and_private_write_access(tmp_path):
+    import json
+    from coldmemory.benchmark import Client
+
+    store = tmp_path / "store"
+    store.mkdir(mode=0o700)
+    tools = ["memory_decide"]
+    with pytest.raises(ValueError, match="read-only"):
+        Server(store, ["private:ro"], local_unsigned=True, tools=tools)
+    with pytest.raises(ValueError, match="local unsigned"):
+        Server(store, tools=tools)
+    assert "memory_decide" not in Server(store, local_unsigned=True).schemas
+    with Client(store, "--tools", "memory_decide,memory_ask,memory_brief,memory_locate") as client:
+        assert {t["name"] for t in client.request("tools/list")["tools"]} == {
+            "memory_decide", "memory_ask", "memory_brief", "memory_locate"}
+        client.send({"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": {
+            "name": "memory_decide", "arguments": {"key": "release", "text": "x" * 1501}}})
+        assert json.loads(client.process.stdout.readline())["error"]["code"] == -32602
+        assert "Ship Monday" in client.call("memory_decide", key="release", text="Ship Monday")
+        assert "Ship Monday" in client.call("memory_ask", query="release")

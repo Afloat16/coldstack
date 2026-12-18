@@ -1,5 +1,10 @@
 import concurrent.futures, os, pathlib, queue, shutil, subprocess, sys, tempfile, xml.etree.ElementTree as ET
 MUTATIONS = [
+    ("incognito turn saved", "coldmemory/ledger.py", "if skip_capture(rules, text) or blocked(rules, row.get", "if blocked(rules, row.get"),
+    ("withheld event still visible", "coldmemory/memory_control.py", "state = 2 if hidden_event", "state = 0 if hidden_event"),
+    ("release restores forgotten keys", "coldmemory/memory_control.py", 'if not old or old["mode"] != "withhold":', 'if not old:'),
+    ("controlled turn still searchable", "coldmemory/ledger.py", 'and not blocked(rules, row["quote"])', ''),
+
     ("password value not redacted", "coldmemory/redact.py", '            text = pattern.sub(lambda m: m["keep"] + MARK + "\\n" * m.group()[len(m["keep"]):].count("\\n"), text)\n', "            pass\n"),
     ("changed bundle file accepted", "coldmemory/cartridge_spec.py", "and sha256_file(path / name) != digest:", "and False:"),
     ("unexpected bundle file accepted", "coldmemory/cartridge_spec.py", "found != expected | {\"SHA256SUMS\"} or ", ""),
@@ -23,11 +28,57 @@ MUTATIONS = [
     ("quote under Stale notes counted as current", "coldmemory/citations.py", "m.start() < stale_from and ", ""),
 ]
 
+FIRST = {
+    "incognito turn saved": "tests/test_control_directives.py",
+    "withheld event still visible": "tests/test_memory_control.py",
+    "release restores forgotten keys": "tests/test_memory_control.py",
+    "controlled turn still searchable": "tests/test_memory_control.py",
+    "password value not redacted": "tests/test_adversarial_ingest.py",
+    "changed bundle file accepted": "tests/test_coldmemory.py::test_damaged_bundle_is_refused",
+    "unexpected bundle file accepted": "tests/test_coldmemory.py::test_damaged_bundle_is_refused",
+    "edited file reported as unchanged": "tests/test_coldmemory.py::test_rewrite_with_the_same_size_and_mtime_is_noticed",
+    "changed file on disk trusted": "tests/test_coldmemory.py::test_throttled_walk_still_drops_a_rewritten_or_deleted_cited_note",
+    "linked line holding a query term skipped":
+        "tests/test_coldmemory.py::test_line_choice_that_skips_unmatched_lines_matches_scoring_every_line",
+    "stale note not replaced": "tests/test_brief_allocation.py",
+    "brief scope outside the allowlist served": "tests/test_l0_brief.py",
+    "superseded note kept in the brief": "tests/test_disk_index.py::test_live_supersedes_in_brief_before_search_rebuild",
+    "hook overrides the launcher scope allowlist": "tests/test_l0_brief.py",
+    "signed supersession ignored by the brief": "tests/test_l0_brief.py::test_signed_supersession_holds_when_the_successor_is_deleted",
+    "fenced example quoted as a rule": "tests/test_l0_brief.py",
+    "brief builds the search index": "tests/test_disk_index.py::test_brief_only_caller_without_disk_index_preserves_note_cache",
+    "brief served without re-reading disk":
+        "tests/test_l0_brief.py::test_a_cited_file_deleted_while_the_brief_rereads_it_leaves_the_brief",
+    "session secret copied into a note": "tests/test_sessions.py",
+    "session replay appends a duplicate": "tests/test_sessions.py",
+    "session reread from the start": "tests/test_sessions.py",
+    "dated sessions dropped as versions of one note": "tests/test_brief_allocation.py",
+    "quote under Stale notes counted as current": "tests/test_brief_allocation.py",
+}
+
 COPY_IGNORE = shutil.ignore_patterns(".git", ".worktrees", "__pycache__", ".pytest_cache", ".venv", "venv", ".cold", "*.cold", ".scratch", "build", "dist", "*.egg-info", "mutation-check-*",
                                      ".env", ".env.*", "*.gguf", "*.safetensors", "*.bin", "*.pt", ".DS_Store")
 
 
+def run_tests(tree, env, report, basetemp, *tests):
+    run = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-x", f"--junitxml={report}",
+         f"--basetemp={basetemp}", *tests],
+        cwd=tree,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    failures = errors = 0
+    if report.is_file():
+        root = ET.fromstring(report.read_text(encoding="utf-8"))
+        failures = len(root.findall(".//testcase/failure"))
+        errors = len(root.findall(".//testcase/error"))
+    return run, failures, errors
+
+
 def run_mutation(job, trees, tmp_dir, env):
+    """Try the tests known to catch this mutation first. Only a miss there runs the whole suite, which decides."""
     idx, (name, rel, old, new) = job
     tree = trees.get()
     try:
@@ -36,29 +87,20 @@ def run_mutation(job, trees, tmp_dir, env):
             raise RuntimeError(f"{name}: mutation target {rel} is outside the copy")
         original = path.read_text(encoding="utf-8")
         assert original.count(old) == 1, (name, original.count(old))
-        report = tmp_dir / f"mut-{idx}.xml"
         path.write_text(original.replace(old, new), encoding="utf-8")
         try:
-            run = subprocess.run(
-                [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-x", f"--junitxml={report}",
-                 f"--basetemp={tmp_dir / f'basetemp-{idx}'}"],
-                cwd=tree,
-                capture_output=True,
-                text=True,
-                env=env,
-            )
+            for step, tests in enumerate([[FIRST[name]], []] if name in FIRST else [[]]):
+                run, failures, errors = run_tests(tree, env, tmp_dir / f"mut-{idx}-{step}.xml",
+                                                  tmp_dir / f"basetemp-{idx}", *tests)
+                ok = run.returncode == 1 and failures > 0 and errors == 0
+                if ok:
+                    break
         finally:
             path.write_text(original, encoding="utf-8")
     finally:
         trees.put(tree)
     lines = (run.stdout.strip() or run.stderr.strip()).splitlines()
     tail = lines[-1] if lines else f"exit {run.returncode}"
-    failures = errors = 0
-    if report.is_file():
-        root = ET.fromstring(report.read_text(encoding="utf-8"))
-        failures = len(root.findall(".//testcase/failure"))
-        errors = len(root.findall(".//testcase/error"))
-    ok = run.returncode == 1 and failures > 0 and errors == 0
     if ok:
         status = "CAUGHT "
     elif run.returncode == 0:

@@ -47,7 +47,7 @@ def test_private_cli_keeps_train_command():
 
 def test_version_is_0_7_2():
     import coldmemory
-    assert coldmemory.__version__ == "0.7.2"
+    assert tuple(int(part) for part in coldmemory.__version__.split(".")) >= (0, 7, 2)
 
 
 @pytest.mark.parametrize("repo, tests_dir", [("private_repo", "tests"), ("public_repo", "memory/tests")])

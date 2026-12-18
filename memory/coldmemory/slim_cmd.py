@@ -1,5 +1,6 @@
 """Reversible diet for CLAUDE.md / AGENTS.md: move cold sections into indexed ColdMemory notes (`coldmemory slim`)."""
 
+import contextlib
 import hashlib
 import json
 import math
@@ -159,7 +160,7 @@ def _target(args):
 def _paths(store, file_path, notes_dir):
     key = hashlib.sha256(str(file_path).encode()).hexdigest()[:16]
     bundle_id = f"slim-{key[:12]}"
-    notes = Path(os.path.abspath(os.path.expanduser(notes_dir))) if notes_dir else store / "slim-notes" / bundle_id
+    notes = Path(os.path.abspath(os.path.expanduser(notes_dir))) if notes_dir else store / "_slim-notes" / bundle_id
     return store / "_slim" / f"{key}.json", store / "_slim" / f"{key}.orig.md", notes, bundle_id
 
 
@@ -254,6 +255,9 @@ def _restore(args, file_path, store, out):
             note.unlink()
     if notes_dir.is_dir() and not any(notes_dir.iterdir()):
         notes_dir.rmdir()
+        if notes_dir.parent in (store / "_slim-notes", store / "slim-notes"):
+            with contextlib.suppress(OSError):
+                notes_dir.parent.rmdir()
     home = store / record["bundle_id"]
     if home.is_dir() and not home.is_symlink():
         shutil.rmtree(home)
@@ -282,13 +286,17 @@ def run(args, *, out=None):
     if args.restore:
         return _restore(args, file_path, store, out)
     if not file_path.is_file():
-        print(f"coldmemory slim: {file_path} not found", file=sys.stderr)
+        what = "is a folder; pass the CLAUDE.md or AGENTS.md file inside it" if file_path.is_dir() else "not found"
+        print(f"coldmemory slim: {file_path} {what}", file=sys.stderr)
         return 2
     if args.days < 0 or args.min_tokens < 0:
         raise ValueError("--days and --min-tokens must be >= 0")
     record_path, orig_path, notes_dir, bundle_id = _paths(store, file_path, args.notes_dir)
     original = file_path.read_bytes()
-    text = original.decode("utf-8")
+    try:
+        text = original.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError(f"{file_path} is not UTF-8 text; save it as UTF-8 first") from None
     if record_path.exists() or BEGIN in text:
         record = json.loads(record_path.read_text(encoding="utf-8")) if record_path.exists() else {}
         if record.get("slim_sha256") == hashlib.sha256(original).hexdigest():
@@ -351,7 +359,7 @@ def register(subparsers):
     mode.add_argument("--apply", action="store_true", help="write the slimmed file, notes and backup")
     mode.add_argument("--restore", action="store_true", help="put the original file back byte-for-byte")
     sub.add_argument("--store", default=str(default_store()), help="default: %(default)s")
-    sub.add_argument("--notes-dir", help="where moved sections go (default: <store>/slim-notes/<id>)")
+    sub.add_argument("--notes-dir", help="where moved sections go (default: <store>/_slim-notes/<id>)")
     sub.add_argument("--log", help="usage JSONL path (default: $XDG_STATE_HOME/coldmemory/usage.jsonl)")
     sub.add_argument("--days", type=int, default=30, help="usage window in days (0 = all time, default: 30)")
     sub.add_argument("--min-tokens", type=int, default=80, help="keep sections under this many tokens (default: 80)")

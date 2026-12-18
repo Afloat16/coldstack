@@ -2,8 +2,8 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.coldstack-dev/coldmemory",
   "title": "ColdMemory",
-  "description": "Local-first agent memory: owner decisions and file:line quotes read from disk now. Pure stdlib.",
-  "version": "0.7.2",
+  "description": "Agent memory: owner decisions and file:line quotes read from disk now. Pure stdlib.",
+  "version": "0.7.3",
   "websiteUrl": "https://coldstack.dev",
   "repository": {
     "url": "https://github.com/coldstack-dev/coldstack",
@@ -15,7 +15,7 @@
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "coldmemory",
-      "version": "0.7.2",
+      "version": "0.7.3",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"

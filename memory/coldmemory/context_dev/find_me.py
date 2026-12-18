@@ -91,11 +91,28 @@ def _normalize_iso_date(val: Any) -> str | None:
 def _extract_markdown_from_scrape(resp: dict[str, Any], url: str) -> tuple[str, dict[str, Any]]:
     md_field = resp.get("markdown")
     md_text = ""
+    meta = dict(resp["metadata"]) if isinstance(resp.get("metadata"), dict) else {}
     if isinstance(md_field, str):
         md_text = md_field.strip()
     elif isinstance(md_field, dict):
         if md_field.get("success") is False:
-            raise ContextApiError(f"Markdown scrape failed for {url}: {md_field.get('error') or 'unknown error'}")
+            code = str(md_field.get("error_code") or "") or None
+            reason = str(md_field.get("message") or md_field.get("error") or "unknown error")
+            final_url = None
+            if code == "WEBSITE_BLOCKED" and isinstance(resp.get("url"), str):
+                from ..seen_links import canonicalize_url
+
+                final_url = canonicalize_url(resp["url"])
+                if final_url:
+                    final_url = urllib.parse.urlsplit(final_url)._replace(query="").geturl()
+            raise ContextApiError(
+                f"Markdown scrape failed for {url}" + (f" ({code})" if code else "") + f": {reason}"
+                + (f" Final URL after redirects: {final_url}" if final_url and final_url != url else ""),
+                error_code=code,
+                final_url=final_url,
+            )
+        if isinstance(md_field.get("source"), str):
+            meta["markdown_source"] = md_field["source"]
         data = md_field.get("data")
         if isinstance(data, str):
             md_text = data.strip()
@@ -106,7 +123,6 @@ def _extract_markdown_from_scrape(resp: dict[str, Any], url: str) -> tuple[str, 
                     break
     if not md_text:
         raise ContextApiError(f"Empty markdown returned for {url}.")
-    meta = resp.get("metadata") if isinstance(resp.get("metadata"), dict) else {}
     return md_text, meta
 
 
@@ -414,7 +430,7 @@ class FindMeHarvester:
                 raise ContextApiError("Full blog/Substack archive mapping requires OAuth or API key.")
             targets = [clean_url]
         else:
-            mapped = self.client.map_urls(host, url_regex=url_regex, note=f"find_me:map:{host}")
+            mapped = self.client.map_urls(host, url_regex=url_regex, max_age_ms=0, note=f"find_me:map:{host}")
             filtered: list[str] = []
             for u in mapped:
                 up = urllib.parse.urlsplit(u)
@@ -504,8 +520,14 @@ class FindMeHarvester:
         )
         parsed = resp.get("parsed")
         if not isinstance(parsed, dict) or parsed.get("success") is False or not isinstance(parsed.get("data"), dict):
-            err = parsed.get("error") if isinstance(parsed, dict) else None
-            raise ContextApiError(f"reddit-user parse failed for u/{username}: {err or 'missing parsed.data'}")
+            info = parsed if isinstance(parsed, dict) else {}
+            code = str(info.get("error_code") or "") or None
+            err = info.get("message") or info.get("error")
+            raise ContextApiError(
+                f"reddit-user parse failed for u/{username}" + (f" ({code})" if code else "")
+                + f": {err or 'missing parsed.data'}",
+                error_code=code,
+            )
         data = parsed["data"]
         rows: list[tuple[str, dict[str, Any]]] = []
         for kind, channel in (("comments", "reply"), ("posts", "post")):
@@ -568,21 +590,29 @@ class FindMeHarvester:
         file_path: str | Path,
         *,
         ocr: bool = False,
-        zdr: bool = True,
+        zdr: bool = False,
         allow_non_zdr_ocr: bool = False,
+        force_ocr: bool = False,
+        describe_figures: bool = False,
         author_verified: bool = True,
         start_page: int | None = None,
         end_page: int | None = None,
     ) -> HarvestItem:
         """Parse a local PDF/DOCX via Context.dev /v1/parse preserving `<!-- page N -->` citations.
 
-        Hard fail-closed rule: if `ocr=True` without explicit `allow_non_zdr_ocr=True` and `zdr=False`,
-        refuse immediately rather than silently dropping Zero Data Retention on private documents.
+        ZDR is opt-in (accounts without the entitlement get 403 ZDR_NOT_ENABLED). Fail-closed rules: OCR,
+        forced OCR and figure descriptions are refused under `zdr=True`, because Context.dev silently skips
+        them there, and `ocr=True` also needs explicit `allow_non_zdr_ocr=True`.
         """
-        if ocr and (zdr or not allow_non_zdr_ocr):
+        if zdr and (ocr or force_ocr or describe_figures):
             raise ZdrOcrConflictError(
-                "Refused remote OCR without explicit allow_non_zdr_ocr=True and zdr=False: "
-                "Context.dev skips OCR when zdr=enabled. Keep confidential scans on local offline OCR."
+                "Refused OCR or figure descriptions with zdr=True: Context.dev skips both when zdr=enabled. "
+                "Keep confidential scans on local offline OCR, or run without --zdr for public documents."
+            )
+        if ocr and not allow_non_zdr_ocr:
+            raise ZdrOcrConflictError(
+                "Refused remote OCR without explicit allow_non_zdr_ocr=True: Context.dev OCR runs without "
+                "zero data retention. Keep confidential scans on local offline OCR."
             )
         p = Path(file_path).expanduser()
         file_bytes = read_regular_file_bytes(p, require_0600=False, reject_hardlinks=True, max_bytes=MAX_PARSE_FILE_BYTES)
@@ -594,6 +624,8 @@ class FindMeHarvester:
             start_page=start_page,
             end_page=end_page,
             zdr=zdr,
+            force_ocr=force_ocr,
+            describe_figures=describe_figures,
             note=f"find_me:parse:{p.name}",
             raw_bytes=file_bytes,
         )

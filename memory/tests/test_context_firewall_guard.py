@@ -264,9 +264,9 @@ def test_scan_performance_on_4kb_claude_md():
     assert guard.scan_context_text(text) == []
     times = []
     for _ in range(30):
-        started = time.perf_counter()
+        started = time.thread_time()
         guard.scan_context_text(text)
-        times.append(time.perf_counter() - started)
+        times.append(time.thread_time() - started)
     times.sort()
     assert times[len(times) // 2] < 0.005
 

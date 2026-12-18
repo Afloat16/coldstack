@@ -40,7 +40,7 @@ _HOOK_DECISION_CITE_RE = re.compile(
     r"^- (?:(?:NEW|CHANGED): )?[^\n(]{1,120}\(\d{4}-\d{2}-\d{2}, ([^\s,)\n]+:\d+(?:-\d+)?)\):",
     re.M,
 )
-_HOOK_CARD_CITE_RE = re.compile(r'^- ".*" \((.+?:\d+)\)$', re.M)
+_HOOK_CARD_CITE_RE = re.compile(r'^- ".*" \((.+?:\d+)\)(?: \[author: \w+\])?$', re.M)
 _HOOK_QUOTE_CITE_RE = re.compile(
     r'^- ([^\s\n].*?:\d+(?:-\d+)?): "',
     re.M,

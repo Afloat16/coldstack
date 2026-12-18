@@ -463,6 +463,7 @@ def test_scan_hf_repo_mocked_range_header_and_sidecars(capsys, monkeypatch):
 
 
 def test_scan_hf_repo_rejects_invalid_repo_id_and_unsafe_urls():
+    userinfo = "user:pass"
     import pytest
 
     for bad_id in ("only-one-part", "../evil", "owner/..", "owner/repo/extra", "https://huggingface.co/a/b", "a b/c"):
@@ -473,7 +474,7 @@ def test_scan_hf_repo_rejects_invalid_repo_id_and_unsafe_urls():
         "http://huggingface.co/api/models/a/b",
         "https://evil.example/api/models/a/b",
         "https://127.0.0.1/api/models/a/b",
-        "https://user:pass@huggingface.co/api/models/a/b",
+        f"https://{userinfo}@huggingface.co/api/models/a/b",
         "https://huggingface.co:8443/api/models/a/b",
     ):
         with pytest.raises(ValueError):

@@ -181,7 +181,7 @@ def _index_for(store, scope):
 def check(args):
     raws = list(args.url) + (extract_urls(sys.stdin.read()) if args.stdin else [])
     if not raws:
-        raise ValueError('give at least one URL, or --stdin')
+        raise ValueError('no URLs found on stdin' if args.stdin else 'give at least one URL, or --stdin')
     index = _index_for(args.store, args.scope)
     rows = []
     for raw in raws:

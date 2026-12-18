@@ -3,7 +3,7 @@
   "proof_date": "2026-12-08",
   "revisions": {
     "coldmemory_package_version": "0.6.0",
-    "coldmemory_stage2_commit": "coldmemory-private main@a410c9c",
+    "coldmemory_stage2_commit": "pre-release build a410c9c",
     "openbot_fork_branch": "local-demo/coldmemory-preturn-hook@97b5ff32e",
     "openbot_base_commit": "nightly-labs/openbot@7c3a9f4f6"
   },

@@ -1,0 +1,86 @@
+[
+  {
+    "kind": "matter", "folder": "Matters", "tails": ["Holdings", "Trust", "Partners"],
+    "cat": ["practice_area", ["Litigation", "Employment", "Tax"]],
+    "place": ["jurisdiction", ["Ontario", "Delaware", "Scotland", "Singapore"]],
+    "person": "partner", "office": ["office", ["Dublin", "Geneva", "Austin"]],
+    "money": "fee_estimate", "day": "hearing_date",
+    "ask": {
+      "count": "How many {cat} matters do we have?",
+      "both": "Pull up all {cat} matters in the {place} jurisdiction.",
+      "span": "which matters have a hearing date between {a} and {b} (inclusive)?",
+      "money": "Matters with a fee estimate below {n}, please.",
+      "join": "Which matters have a partner based in our {office} office?",
+      "person": "Which matters is {person} the partner on?",
+      "now": "{name} - which practice area?",
+      "then": "What practice area was {name} filed under on {day}?",
+      "lost": "Who is opposing counsel on {name}?",
+      "ghost": "Which practice area does {name} sit in?",
+      "fix": "Quick fix - {name} is a {cat} matter, not {old}. Please update."
+    },
+    "prose": "{name} has been moved over to {cat}."
+  },
+  {
+    "kind": "campaign", "folder": "Campaigns", "tails": ["Launch", "Push", "Drive"],
+    "cat": ["channel", ["Social", "Print", "Radio"]],
+    "place": ["market", ["Mexico", "Poland", "Thailand", "Egypt"]],
+    "person": "strategist", "office": ["studio", ["Manila", "Lyon", "Seattle"]],
+    "money": "media_budget", "day": "launch_date",
+    "ask": {
+      "count": "Number of {cat} campaigns?",
+      "both": "{cat} campaigns in the {place} market - which ones?",
+      "span": "Which campaigns launch between {a} and {b}, both dates included?",
+      "money": "Which campaigns have a media budget of more than {n}?",
+      "join": "Give me the campaigns whose strategist works out of the {office} studio.",
+      "person": "how many campaigns is {person} strategist on",
+      "now": "what channel is {name} on?",
+      "then": "Which channel was {name} using on {day}?",
+      "lost": "What was the click-through rate on {name}?",
+      "ghost": "Which channel is {name} running on?",
+      "fix": "hey, {name} is {cat} not {old} - can you fix the notes"
+    },
+    "prose": "{name} switched channel to {cat}."
+  },
+  {
+    "kind": "trial", "folder": "Trials", "tails": ["Study", "Cohort", "Arm"],
+    "cat": ["phase", ["Pilot", "Pivotal", "Extension"]],
+    "place": ["site_country", ["Sweden", "India", "Peru", "Ghana"]],
+    "person": "investigator", "office": ["hospital", ["Kingsway", "Riverside", "Eastfield"]],
+    "money": "sponsor_funding", "day": "interim_readout",
+    "ask": {
+      "count": "Please confirm the number of trials currently in the {cat} phase.",
+      "both": "List {cat} trials whose site country is {place}.",
+      "span": "Trials with an interim readout dated {a} to {b} inclusive?",
+      "money": "Which trials have sponsor funding below {n}?",
+      "join": "Which trials have an investigator based at {office} hospital?",
+      "person": "Which trials list {person} as investigator?",
+      "now": "Current phase of {name}?",
+      "then": "What phase was {name} in as of {day}?",
+      "lost": "How many adverse events has {name} reported?",
+      "ghost": "What phase is {name} in?",
+      "fix": "For the record: {name} is in the {cat} phase. The {old} entry is incorrect and should be replaced."
+    },
+    "prose": "{name} entered the {cat} phase."
+  },
+  {
+    "kind": "venue", "folder": "Venues", "tails": ["Hall", "Arena", "Pavilion"],
+    "cat": ["layout", ["Theatre", "Banquet", "Cabaret"]],
+    "place": ["city", ["Lagos", "Oslo", "Quito", "Hanoi"]],
+    "person": "coordinator", "office": ["hub", ["Northern", "Coastal", "Midlands"]],
+    "money": "hire_fee", "day": "contract_end",
+    "ask": {
+      "count": "how many {cat} venues on the books?",
+      "both": "Which {place} venues have a {cat} layout?",
+      "span": "Venues with a contract ending any time from {a} to {b}?",
+      "money": "Show venues with a hire fee of at least {n}.",
+      "join": "Which venues are looked after by a coordinator from the {office} hub?",
+      "person": "{person} coordinates which venues?",
+      "now": "What layout does {name} have?",
+      "then": "Layout of {name} back on {day}?",
+      "lost": "How many parking spaces does {name} have?",
+      "ghost": "What's the layout at {name}?",
+      "fix": "{name}'s layout is {cat}. Someone put {old}, please correct."
+    },
+    "prose": "{name} now runs a {cat} layout."
+  }
+]

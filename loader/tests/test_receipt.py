@@ -184,7 +184,10 @@ def test_check_revocations_without_url_fails_offline(signed):
 
 
 def test_check_revocations_after_bad_signature_skips_network(tmp_path, key):
-    payload = _payload(key, revocation_url="https://coldstack.dev/revocations.json")
+    payload = _payload(
+        key,
+        revocation_url="https://coldstack.dev/revocations.json",
+    )
     env = _sign(payload, key)
     env = copy.deepcopy(env)
     env["payload"]["metrics"] = {"tampered": True}

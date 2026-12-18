@@ -1,14 +1,14 @@
 # Memory Arena v1 leaderboard
 
-Measured on this machine on 2026-12-09T01:22:04+00:00 (Python 3.14.4, Linux x86_64, 8 CPUs). Every number below came from running the systems here. No model was called and no money was spent.
+Measured on this machine on 2026-12-16T21:44:19+00:00 (Python 3.14.4, Linux x86_64, 8 CPUs). Every number below came from running the systems here. No model was called and no money was spent.
 
 ## 1. Past chat and note recall
 
 | Measure | ColdMemory | Plain Markdown full dump | Naive BM25 RAG |
 | --- | --- | --- | --- |
 | Facts found (%) | 100 | 100 | 100 |
-| Current rule kept after a context compaction (%) | 23.48 | 24.35 | 24.35 |
-| All after-compaction rule questions passed (%) | 29.6 | 22.4 | 22.4 |
+| Current rule kept after a context compaction (%) | 89.78 | 24.35 | 24.35 |
+| All after-compaction rule questions passed (%) | 90.6 | 22.4 | 22.4 |
 
 ## 2. Decisions and dropped rules
 
@@ -25,7 +25,7 @@ Measured on this machine on 2026-12-09T01:22:04+00:00 (Python 3.14.4, Linux x86_
 | --- | --- | --- | --- |
 | file:line sources that match the disk (%) | 100 | n/a | 99.71 |
 | Deleted file gone on the next turn (%) | 100 | 100 | 0 |
-| No look-alike fact from another project (%) | 80 | 0 | 0 |
+| No look-alike fact from another project (%) | 20 | 0 | 0 |
 | Made-up sources for never-written facts | 0 | 0 | 0 |
 
 ## 4. Speed, size and cost
@@ -33,24 +33,24 @@ Measured on this machine on 2026-12-09T01:22:04+00:00 (Python 3.14.4, Linux x86_
 | Measure | ColdMemory | Plain Markdown full dump | Naive BM25 RAG |
 | --- | --- | --- | --- |
 | Tool list tokens loaded once | 692 | 0 | 0 |
-| Tokens added per turn, mean | 298.6 | 17,417 | 3,748.9 |
-| Tokens added per turn, max | 574 | 30,285 | 4,010 |
-| Token growth, last 50 compactions vs first 50 | 1.06 | 18.8 | 2.59 |
-| Warm answer time p50 (ms) | 22.56 | 53.65 | 1.62 |
-| Warm answer time p95 (ms) | 32.79 | 55.44 | 2.25 |
-| Warm answer time p99 (ms) | 121.85 | 59.59 | 3.24 |
-| Cold answer time p50 (ms) | 229.85 | 109.15 | 214.03 |
-| Cold answer time p95 (ms) | 276.9 | 120.8 | 275.51 |
-| Cold answer time p99 (ms) | 330.27 | 127.96 | 327.24 |
-| After-compaction answer time drift, last 50 vs first 50 | 0.98 | 17.5 | 9.11 |
-| New rule findable after (ms), p50 | 67.26 | 61.95 | 86.15 |
-| New rule findable after (ms), max | 1,033.79 | 62.63 | 86.4 |
+| Tokens added per turn, mean | 482.4 | 17,417 | 3,748.9 |
+| Tokens added per turn, max | 579 | 30,285 | 4,010 |
+| Token growth, last 50 compactions vs first 50 | 1.07 | 18.8 | 2.59 |
+| Warm answer time p50 (ms) | 29.22 | 68.87 | 1.62 |
+| Warm answer time p95 (ms) | 69.47 | 105.05 | 4.66 |
+| Warm answer time p99 (ms) | 136.79 | 137.7 | 5.65 |
+| Cold answer time p50 (ms) | 275.71 | 132.67 | 240.82 |
+| Cold answer time p95 (ms) | 354.98 | 184.31 | 313.55 |
+| Cold answer time p99 (ms) | 403.46 | 221.78 | 326.91 |
+| After-compaction answer time drift, last 50 vs first 50 | 0.62 | 18.23 | 10.81 |
+| New rule findable after (ms), p50 | 103.36 | 72.95 | 97.34 |
+| New rule findable after (ms), max | 1,267.37 | 92.06 | 104.66 |
 | Money spent on this run ($) | 0 | 0 | 0 |
-| Model input cost of added tokens per 10,000 turns ($) | 11.95 | 696.68 | 149.96 |
+| Model input cost of added tokens per 10,000 turns ($) | 19.29 | 696.68 | 149.96 |
 
 ## Run notes
 
-- ColdMemory: new rules never found within 20 tries: 0. Cold and warm answers scored the same on 32/50 cold runs.
+- ColdMemory: new rules never found within 20 tries: 0. Cold and warm answers scored the same on 50/50 cold runs.
 - Plain Markdown full dump: new rules never found within 20 tries: 0. Cold and warm answers scored the same on 50/50 cold runs.
 - Naive BM25 RAG: new rules never found within 20 tries: 0. Cold and warm answers scored the same on 50/50 cold runs.
 
@@ -78,7 +78,7 @@ python3 benchmarks/memory-arena/run_arena.py --out arena-results
 
 - corpus.json: `6a61bf48862c0239f8a5dc86c7553d93c9f4f107ca468f0cd8179d26c0b5e0bb`
 - tasks.json: `5c8e0dce812aa27171c972c64cfbb1f42095ba93f8684895cf6cb13ea7ac325a`
-- runner code: `a296ad20171130167fdd50059eecd96c238a5dbf81ea6bfaf7780aa68fcf199d`
-- results: `882e61c92914edab5cd35b587a571426dd2ac725fecb41e4100739928bc52db5`
+- runner code: `6ad5e7ef8096d1e698ef29d4c015d3d3099903b68db6c2559505451439819ec7`
+- results: `ee9874310eebfffef7e2ddfcc32acfc90419e7aef8c7c951590579d753015942`
 
 The results checksum covers every field of leaderboard.json except itself, including the environment, the time it was made and the example input price.

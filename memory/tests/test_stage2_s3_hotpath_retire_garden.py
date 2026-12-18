@@ -651,3 +651,41 @@ def test_missed_hunt_rejects_parent_traversal_through_a_link(tmp_path):
     for path in (f'{tmp_path}/hop/../plan.md', f'{real}/inner/../plan.md'):
         with pytest.raises(ValueError):
             missed_hunt.record_missed_hunt(tmp_path / 'store', 'private', 'release checklist', path)
+
+
+def test_learned_pointers_are_read_once_per_file_version(tmp_path, monkeypatch):
+    store_root = tmp_path / 'store'
+    target = tmp_path / 'deploy.md'
+    target.write_text('# Deploy\nRun the release checklist before shipping.\n', encoding='utf-8')
+    missed_hunt.learn_line(store_root, 'where is the release checklist', target, 2)
+    reads = []
+    real = missed_hunt._read_rows
+    monkeypatch.setattr(missed_hunt, '_read_rows', lambda *a: reads.append(1) or real(*a))
+    for _ in range(3):
+        assert missed_hunt.lookup_missed_hunts(store_root, 'private', 'release checklist again')
+    assert len(reads) == 1
+    other = tmp_path / 'ship.md'
+    other.write_text('Ship the canary first.\n', encoding='utf-8')
+    missed_hunt.learn_line(store_root, 'how do we ship the canary', other, 1)
+    assert missed_hunt.lookup_missed_hunts(store_root, 'private', 'ship the canary')[0]['path'] == str(other)
+    assert len(reads) == 2
+
+
+def test_a_late_first_read_of_many_pointers_still_fills_the_cache(tmp_path, monkeypatch):
+    store_root = tmp_path / 'store'
+    target = tmp_path / 'deploy.md'
+    target.write_text('# Deploy\nRun the release checklist before shipping.\n', encoding='utf-8')
+    missed_hunt.learn_line(store_root, 'where is the release checklist', target, 2)
+    db = store_root / '_ledger/private/missed_hunts.sqlite'
+    with sqlite3.connect(db) as conn:
+        conn.executemany('INSERT INTO hunt VALUES (?,?,?,?,1,0)',
+                         [(json.dumps([f'alpha{i}', f'beta{i}']), str(target), i + 3, 'x') for i in range(5000)])
+    conn.close()
+    missed_hunt._ROWS.clear()
+    prompt = 'what was on our release checklist again?'
+    with monkeypatch.context() as late:
+        late.setattr(missed_hunt, '_late', lambda deadline: True)
+        assert missed_hunt.verified_hints(db, prompt, deadline=time.monotonic() + 1) == []
+    missed_hunt._FILLING[str(db)].join(10)
+    assert len(missed_hunt._ROWS[str(db)][1]) == 5001
+    assert missed_hunt.verified_hints(db, prompt, deadline=time.monotonic() + 1)

@@ -21,7 +21,8 @@ import sysconfig
 import time
 import tomllib
 
-from . import cartridge_spec as spec
+from . import active_store, cartridge_spec as spec
+from .active_store import default_store
 from . import hooks_snippet, ingest, verifier, wiki_preset
 from . import sessions as sessions_mod
 from .multihop_retriever import DiskEngine
@@ -30,7 +31,8 @@ from .verifier import NO_MATCH, make_backend
 DEFAULT_ID = "notes"
 DEFAULT_TOOLS = "memory_ask"
 AUTO_CLIENTS = ("claude", "claude-desktop", "cursor", "windsurf", "opencode", "t3code", "codex", "openbot", "hermes", "grok")
-ALL_CLIENTS = AUTO_CLIENTS
+MANUAL_CLIENTS = ("grokbot", "orca")
+ALL_CLIENTS = (*AUTO_CLIENTS, *MANUAL_CLIENTS)
 CLIENT_ALIASES = {
     "claude-code": "claude",
     "claudecode": "claude",
@@ -38,21 +40,16 @@ CLIENT_ALIASES = {
     "claude_desktop": "claude-desktop",
     "t3-code": "t3code",
     "t3_code": "t3code",
+    "open-bot": "openbot",
+    "open_bot": "openbot",
+    "grok-bot": "grokbot",
+    "grok_bot": "grokbot",
 }
 HERMES_FILES = ("__init__.py", "plugin.yaml")
 _TOKEN = re.compile(r"[a-z0-9]+")
 _URL = re.compile(r"https?://\S+")
 _RULE_HINT = re.compile(r"\b(?:rules?|decisions?|polic(?:y|ies)|constraints?)\b", re.I)
 _ARCHIVE_CITE = re.compile(r"^- (?P<path>.+?):\d+(?:-\d+)? \[current\]$", re.M)
-
-
-def default_store(home=None, env=None):
-    """Default local owner store under XDG_DATA_HOME or ~/.local/share/coldmemory."""
-    env = os.environ if env is None else env
-    home_dir = Path.home() if home is None else Path(home)
-    xdg = env.get("XDG_DATA_HOME", "")
-    base = Path(xdg) if xdg and Path(xdg).is_absolute() else home_dir / ".local" / "share"
-    return (base / "coldmemory").absolute()
 
 
 def default_sessions_out(home=None, env=None):
@@ -252,7 +249,7 @@ def _ensure_private_store(store_path):
     try:
         spec._check_private(store_path, directory=True)
     except ValueError as error:
-        raise ValueError(f"{store_path}: {error} (run: chmod 700 {shlex.quote(str(store_path))})") from error
+        raise ValueError(spec.store_problem(store_path, error)) from error
 
 
 @contextmanager
@@ -334,20 +331,24 @@ def _bundle_unchanged(store_path, existing_bundle, corpus):
     """True when the existing bundle already matches disk notes and approved queue entries (caller holds bundle lock)."""
     if any(spec.freshness(existing_bundle, corpus).values()):
         return False
-    graph = corpus.graph()
+    return _queue_unchanged(store_path, existing_bundle, corpus.notes)
+
+
+def _queue_unchanged(store_path, existing_bundle, notes):
+    """True when the bundle's approved and outdated queue counts still match the live notes."""
     approved, outdated = [], 0
     for entry in spec._read_queue(store_path / existing_bundle.id):
         if not entry["approved"]:
             continue
-        if all(graph.get(s["key"], {}).get("sha256") == s["sha256"]
-               and not corpus.notes[s["key"]].stale for s in entry["sources"]):
+        if all((note := notes.get(s["key"])) is not None and note.sha256 == s["sha256"]
+               and not note.stale for s in entry["sources"]):
             approved.append(entry)
         else:
             outdated += 1
     counts = existing_bundle.manifest["counts"]
     if len(approved) != counts["approved_notes"] or outdated != counts.get("outdated_approved_notes", 0):
         return False
-    if approved:
+    if approved and counts["val"]:
         expected_groups = {hashlib.sha256(f"approved:{e['id']}".encode()).hexdigest()[:16] for e in approved}
         val_path = existing_bundle.path / "val.jsonl"
         try:
@@ -575,8 +576,19 @@ def detect_clients(home=None, env=None, which=shutil.which):
     return detected
 
 
+def _normalize_clients_arg(raw):
+    if raw is None:
+        return "auto"
+    if isinstance(raw, (list, tuple)):
+        parts = [str(item).strip() for item in raw]
+        if any(not p for p in parts):
+            raise ValueError("unknown client ''; choose from: " + ", ".join(["auto", "none", *ALL_CLIENTS]))
+        return ",".join(parts) if parts else "auto"
+    return str(raw)
+
+
 def resolve_clients(spec_str, home=None, env=None, which=shutil.which):
-    raw = (spec_str or "auto").strip().lower()
+    raw = _normalize_clients_arg(spec_str).strip().lower()
     if raw == "none":
         return []
     if raw == "auto":
@@ -2067,7 +2079,7 @@ def _finalize_client_report(client, summary, files, notes, file_texts):
 
 
 def _preflight_clients(clients, store_path, package_root, *, force=False, home=None, env=None, python=sys.executable,
-                       hooks=True):
+                       hooks=True, openbot_preset=False):
     """Build the client plan and preflight every target file once, returning (plan_entries, preview_reports).
 
     With hooks False, only MCP configs are written: no push hooks for Claude Code or Codex, no Cursor hook."""
@@ -2138,11 +2150,20 @@ def _preflight_clients(clients, store_path, package_root, *, force=False, home=N
         elif client == "t3code":
             t3_dir = _t3code_userdata_dir(home_dir, env)
             settings_path = t3_dir / "settings.json"
+            hook_cmd._check_no_symlink_target(settings_path)
+
+            def _merge_t3code(text, p=settings_path):
+                hook_cmd._check_no_symlink_target(p)
+                return _merge_json_mcp(text, server_cfg, p, force=force)
+
+            _merge_t3code._always_recheck = True
             plans.append((
                 "t3code",
                 f"1-tool MCP (memory_ask, 196 compact o200k tok) in T3 Code {settings_path} (enable Settings -> Labs -> MCP gateway)",
-                [(settings_path, lambda text, p=settings_path: _merge_json_mcp(text, server_cfg, p, force=force))],
-                [],
+                [(settings_path, _merge_t3code)],
+                [
+                    f"Or paste stdio MCP JSON from: coldmemory snippet t3code --store {shlex.quote(str(store_path))} --local-unsigned --tools {DEFAULT_TOOLS}",
+                ],
                 t3_dir / ".coldmemory.lock",
             ))
         elif client == "opencode":
@@ -2204,12 +2225,26 @@ def _preflight_clients(clients, store_path, package_root, *, force=False, home=N
                 grok_dir / ".coldmemory.lock",
             ))
         elif client == "openbot":
-            form = hooks_snippet.snippet("openbot", store_path, package_root=package_root, python=python,
-                                         scope="private", local_unsigned=True, tools=DEFAULT_TOOLS)
+            if openbot_preset:
+                form = hooks_snippet.snippet("openbot", store_path, package_root=package_root, python=python,
+                                             scope="private", local_unsigned=True, preset="openbot")
+                openbot_summary = "Desktop MCP form fields (--preset openbot: memory_ask + memory_remember auto-save; manual paste in OpenBot UI)"
+            else:
+                form = hooks_snippet.snippet("openbot", store_path, package_root=package_root, python=python,
+                                             scope="private", local_unsigned=True, tools=DEFAULT_TOOLS)
+                openbot_summary = "Desktop MCP form fields (memory_ask; manual paste in OpenBot UI)"
             openbot_notes = [
                 "Manual step required - in OpenBot Desktop (Settings -> MCP servers -> Connect to a custom MCP), paste:",
                 *[f"  {line}" for line in form.splitlines()],
             ]
+            if openbot_preset:
+                openbot_notes.append(
+                    f"Direct stdio command: coldmemory mcp --preset openbot --store {shlex.quote(str(store_path))}"
+                )
+            else:
+                openbot_notes.append(
+                    f"For auto-save (memory_ask + memory_remember), use --preset openbot or launch: coldmemory mcp --preset openbot --store {shlex.quote(str(store_path))}"
+                )
             if "claude" in clients:
                 openbot_notes.append(
                     f"OpenBot Claude agents automatically reuse push hooks from {home_dir / '.claude' / 'settings.json'}."
@@ -2220,9 +2255,25 @@ def _preflight_clients(clients, store_path, package_root, *, force=False, home=N
                 )
             plans.append((
                 "openbot",
-                "Desktop MCP form fields (memory_ask; manual paste in OpenBot UI)",
+                openbot_summary,
                 [],
                 openbot_notes,
+                None,
+            ))
+        elif client in MANUAL_CLIENTS:
+            label = "GrokBot" if client == "grokbot" else "Orca"
+            mcp_json = hooks_snippet.snippet(client, store_path, package_root=package_root, python=python,
+                                             scope="private", local_unsigned=True, tools=DEFAULT_TOOLS)
+            stdio_cmd = f"coldmemory mcp --store {shlex.quote(str(store_path))} --local-unsigned --tools {DEFAULT_TOOLS}"
+            plans.append((
+                client,
+                f"Standard stdio MCP config for {label} (manual copy/paste; no local config file edited)",
+                [],
+                [
+                    f"Manual step required - paste this stdio MCP JSON into {label}'s MCP settings:",
+                    *[f"  {line}" for line in mcp_json.splitlines()],
+                    f"Or run the stdio server command directly: {stdio_cmd}",
+                ],
                 None,
             ))
         elif client == "hermes":
@@ -2334,6 +2385,10 @@ def _apply_preflighted_clients(preflighted):
             rolled_back = []
             unrolled = []
             try:
+                if client == "t3code":
+                    from . import hook_cmd
+                    for path, _, _ in op_plans:
+                        hook_cmd._check_no_symlink_target(path)
                 with _client_apply_lock(lock_path if op_plans else None):
                     try:
                         for path, merge_fn, cached in op_plans:
@@ -2406,8 +2461,11 @@ def _format_retry_flags(args):
         parts += ["--store", shlex.quote(str(args.store))]
     if args.id:
         parts += ["--id", shlex.quote(str(args.id))]
-    if args.clients and args.clients != "auto":
-        parts += ["--clients", shlex.quote(str(args.clients))]
+    clients_str = _normalize_clients_arg(getattr(args, "clients", None))
+    if clients_str and clients_str != "auto":
+        parts += ["--clients", shlex.quote(clients_str)]
+    if getattr(args, "preset", None):
+        parts += ["--preset", shlex.quote(str(args.preset))]
     if args.force:
         parts.append("--force")
     if args.dry_run:
@@ -2573,15 +2631,21 @@ def run(args, *, home=None, env=None, python=sys.executable, which=shutil.which,
         try:
             spec._check_private(store_path, directory=True)
         except ValueError as error:
-            raise ValueError(f"{store_path}: {error} (run: chmod 700 {shlex.quote(str(store_path))})") from error
+            raise ValueError(spec.store_problem(store_path, error)) from error
 
-    clients = resolve_clients(args.clients, home=home_dir, env=env, which=which)
+    clients_arg = _normalize_clients_arg(args.clients)
+    clients = resolve_clients(clients_arg, home=home_dir, env=env, which=which)
+    if preset == "openbot":
+        if clients_arg.strip().lower() == "none":
+            raise ValueError("--preset openbot cannot be combined with --clients none")
+        if "openbot" not in clients:
+            clients.append("openbot")
     package_root = _package_root()
 
     # Single-pass preflight of client configs BEFORE refreshing notes or touching the store.
     preflighted_plan, preview_reports = _preflight_clients(
         clients, store_path, package_root, force=args.force, home=home_dir, env=env, python=python,
-        hooks=not getattr(args, "no_hooks", False),
+        hooks=not getattr(args, "no_hooks", False), openbot_preset=(preset == "openbot"),
     )
 
     if use_notion and not vault_sources and not use_sessions:
@@ -2654,11 +2718,11 @@ def run(args, *, home=None, env=None, python=sys.executable, which=shutil.which,
             for line in wiki_preset.format_wiki_audit_lines(wa):
                 print(f"  {line}", file=out)
         _print_client_reports(preview_reports, apply_changes=False, dry_run=True, sources=vault_sources,
-                              store_path=store_path, bundle_id=bundle_id, clients_arg=args.clients, force=args.force,
+                              store_path=store_path, bundle_id=bundle_id, clients_arg=clients_arg, force=args.force,
                               query=args.query, use_sessions=use_sessions, sessions_out_arg=sessions_out_arg,
                               use_notion=use_notion, notion_out_arg=notion_out_arg,
                               notion_token_env=notion_token_env, notion_database_ids=notion_database_ids,
-                              cli=cli, out=out)
+                              preset=preset, cli=cli, out=out)
         return 0
 
     session_counts = None
@@ -2792,6 +2856,7 @@ def run(args, *, home=None, env=None, python=sys.executable, which=shutil.which,
             live = _build_live_cards(store_path, obsidian_vaults)
         except (OSError, ValueError, sqlite3.Error) as error:
             live = dict(error=str(error))
+    active_store.save(store_path, home_dir, env)
     apply_deferred = bool(args.apply and staged_only)
     reports = _apply_preflighted_clients(preflighted_plan) if (args.apply and not apply_deferred) else preview_reports
     elapsed = time.perf_counter() - started
@@ -2832,6 +2897,10 @@ def run(args, *, home=None, env=None, python=sys.executable, which=shutil.which,
         note_tag = ""
     print(f"  Bundle:  {bundle_id} ({counts['notes']} notes, active rev {active_bundle.revision[:12]}){note_tag}",
           file=out)
+    skipped = active_bundle.manifest.get("skipped") or {}
+    if skipped:
+        reasons = ", ".join(f"{count} {reason}" for reason, count in sorted(skipped.items()))
+        print(f"  Skipped: {reasons} (not indexed)", file=out)
     if live and "error" in live:
         print(f"  Obsidian: live cards skipped ({live['error']})", file=out)
     elif live:
@@ -2851,19 +2920,19 @@ def run(args, *, home=None, env=None, python=sys.executable, which=shutil.which,
         print(f"  {line}", file=out)
     _print_client_reports(reports, apply_changes=(args.apply and not apply_deferred), dry_run=False,
                           sources=vault_sources, store_path=store_path, bundle_id=bundle_id,
-                          clients_arg=args.clients, force=args.force, query=args.query,
+                          clients_arg=clients_arg, force=args.force, query=args.query,
                           deferred_revision=(bundle.revision if apply_deferred else None),
                           use_sessions=use_sessions, sessions_out_arg=sessions_out_arg,
                           use_notion=use_notion, notion_out_arg=notion_out_arg,
                           notion_token_env=notion_token_env, notion_database_ids=notion_database_ids,
-                          cli=cli, out=out)
+                          preset=preset, cli=cli, out=out)
     return 0
 
 
 def _print_client_reports(reports, *, apply_changes, dry_run, sources, store_path, bundle_id, clients_arg,
                           force=False, query=None, deferred_revision=None, use_sessions=False,
                           sessions_out_arg=None, use_notion=False, notion_out_arg=None,
-                          notion_token_env=None, notion_database_ids=None, cli="coldmemory", out=None):
+                          notion_token_env=None, notion_database_ids=None, preset=None, cli="coldmemory", out=None):
     src_parts = []
     if sources:
         src_parts.append(_format_source_args(sources))
@@ -2881,6 +2950,7 @@ def _print_client_reports(reports, *, apply_changes, dry_run, sources, store_pat
             src_parts.append(f"--notion-database-id {shlex.quote(str(db_id))}")
     src_args = " ".join(src_parts)
     clients_flag = f" --clients {shlex.quote(clients_arg)}" if clients_arg and clients_arg != "auto" else ""
+    preset_flag = f" --preset {shlex.quote(str(preset))}" if preset else ""
     force_flag = " --force" if force else ""
     query_flag = f" --query {shlex.quote(query)}" if query else ""
     print(file=out)
@@ -2891,7 +2961,7 @@ def _print_client_reports(reports, *, apply_changes, dry_run, sources, store_pat
         print("Clients: none detected automatically.", file=out)
         hint_clients = clients_flag or " --clients claude,codex"
         print(f"  Wire later: {cli} init {src_args} "
-              f"--store {shlex.quote(str(store_path))} --id {bundle_id}{hint_clients}{force_flag}{query_flag} --apply", file=out)
+              f"--store {shlex.quote(str(store_path))} --id {bundle_id}{hint_clients}{preset_flag}{force_flag}{query_flag} --apply", file=out)
         return
     if deferred_revision:
         heading = "Clients deferred (staged revision not yet active - no client config edited):"
@@ -2914,12 +2984,12 @@ def _print_client_reports(reports, *, apply_changes, dry_run, sources, store_pat
         print(f"  {cli} activate --store {shlex.quote(str(store_path))} --id {bundle_id} "
               f"--revision {deferred_revision}", file=out)
         print(f"  {cli} init {src_args} --store {shlex.quote(str(store_path))} --id {bundle_id}"
-              f"{clients_flag}{force_flag}{query_flag} --apply", file=out)
+              f"{clients_flag}{preset_flag}{force_flag}{query_flag} --apply", file=out)
     elif not apply_changes and (any_pending or dry_run):
         print(file=out)
         print("Next: run with --apply to write supported client configs safely (backups created first):", file=out)
         print(f"  {cli} init {src_args} --store {shlex.quote(str(store_path))} --id {bundle_id}"
-              f"{clients_flag}{force_flag}{query_flag} --apply",
+              f"{clients_flag}{preset_flag}{force_flag}{query_flag} --apply",
               file=out)
 
 
@@ -2942,16 +3012,16 @@ def register(commands):
                      help="environment variable holding your Notion integration token (requires --notion)")
     sub.add_argument("--notion-database-id", action="append",
                      help="sync only specific Notion database ID(s) (repeatable; requires --notion)")
-    sub.add_argument("--preset", choices=("llm-wiki",),
-                     help="vault layout preset (llm-wiki: validates raw/ + wiki/ + CLAUDE.md and flags stale wiki pages)")
+    sub.add_argument("--preset", choices=("llm-wiki", "openbot"),
+                     help="preset mode (llm-wiki: validates raw/ + wiki/ + CLAUDE.md; openbot: emits OpenBot --preset openbot auto-save setup)")
     sub.add_argument("--obsidian", action="store_true",
                      help="build live cards and a cold archive from the vault(s); automatic when a folder has .obsidian/")
-    sub.add_argument("--store", help="store folder (default: $XDG_DATA_HOME/coldmemory or ~/.local/share/coldmemory)")
+    sub.add_argument("--store", help="store folder, saved as the active store (default: the active store)")
     sub.add_argument("--id", help=f"bundle ID (default: {DEFAULT_ID}, auto-suffixed on collision)")
     sub.add_argument("--force", action="store_true",
                      help="overwrite an existing --id for different sources/signing mode; with --apply, also replace signed, remote, or customized ColdMemory entries in selected clients")
-    sub.add_argument("--clients", default="auto",
-                     help="auto (default), none, or comma-separated: claude,claude-desktop,cursor,windsurf,opencode,t3code,codex,openbot,hermes,grok")
+    sub.add_argument("--clients", "--client", dest="clients", action="append", default=None,
+                     help=f"auto (default), none, or comma-separated/repeatable: {','.join(ALL_CLIENTS)}")
     mode = sub.add_mutually_exclusive_group()
     mode.add_argument("--apply", action="store_true",
                       help="write detected client configs with timestamped backups (close running clients first)")

@@ -707,8 +707,15 @@
       "scope": "verification",
       "kind": "dependency-license-review",
       "path": "@dependency/cold-loader",
-      "fingerprint": "2c9d154311201ef9",
-      "reason": "Reviewed this repo's loader/pyproject.toml and LICENSE: Apache-2.0, a permissive licence."
+      "fingerprint": "3259498e58b65c31",
+      "reason": "Verified cold-loader 0.1.2 uses Apache-2.0 and includes the license and both notices from the loader source."
+    },
+    {
+      "scope": "verification",
+      "kind": "dependency-license-review",
+      "path": "@dependency/coldmemory",
+      "fingerprint": "32eb279d47542157",
+      "reason": "Verified coldmemory 0.7.3 uses Apache-2.0 and includes the license and notice from the package source."
     },
     {
       "scope": "verification",
@@ -721,8 +728,8 @@
       "scope": "verification",
       "kind": "dependency-license-review",
       "path": "@dependency/packaging",
-      "fingerprint": "276150b92c7aad9a",
-      "reason": "Reviewed the wheel METADATA and bundled licence file: Apache-2.0 OR BSD-2-Clause, a permissive licence."
+      "fingerprint": "347ab0aa2f8ed649",
+      "reason": "Reviewed packaging 26.4 metadata and both license texts. Apache-2.0 OR BSD-2-Clause."
     },
     {
       "scope": "verification",
@@ -1330,7 +1337,7 @@
   "quickstart": [
     {
       "file": "README.md",
-      "line": 16,
+      "line": 90,
       "argv": [
         "pip",
         "install",
@@ -1339,19 +1346,34 @@
     },
     {
       "file": "README.md",
-      "line": 17,
+      "line": 91,
       "argv": [
-        "cold-verify",
+        "cold-cartridge",
         "--help"
       ]
     },
     {
       "file": "README.md",
-      "line": 34,
+      "line": 196,
       "argv": [
         "pip",
         "install",
-        "./loader[test]"
+        "--no-compile",
+        "./loader[test]",
+        "setuptools>=70.1",
+        "-r",
+        "memory/requirements-test.txt"
+      ]
+    },
+    {
+      "file": "README.md",
+      "line": 197,
+      "argv": [
+        "pip",
+        "install",
+        "--no-deps",
+        "-e",
+        "./memory"
       ]
     }
   ],
@@ -1373,6 +1395,88 @@
         "-m",
         "pytest",
         "-q",
+        "-m",
+        "not timed",
+        "-k",
+        "test_stage2_s2_archive_and_obsidian",
+        "memory/tests"
+      ]
+    },
+    {
+      "role": "tests",
+      "argv": [
+        "python",
+        "-m",
+        "pytest",
+        "-q",
+        "-m",
+        "not timed",
+        "-k",
+        "test_bench_v1",
+        "memory/tests"
+      ]
+    },
+    {
+      "role": "tests",
+      "argv": [
+        "python",
+        "-m",
+        "pytest",
+        "-q",
+        "-m",
+        "not timed",
+        "-k",
+        "test_memory_arena",
+        "memory/tests"
+      ]
+    },
+    {
+      "role": "tests",
+      "argv": [
+        "python",
+        "-m",
+        "pytest",
+        "-q",
+        "-m",
+        "not timed",
+        "-n",
+        "8",
+        "--dist",
+        "loadscope",
+        "--no-loadscope-reorder",
+        "-k",
+        "(test_init_onboarding or test_stage2 or test_context_dev_connector or test_vault_snapshots) and not (test_stage2_s2_archive_and_obsidian or test_bench_v1 or test_memory_arena)",
+        "memory/tests"
+      ]
+    },
+    {
+      "role": "tests",
+      "argv": [
+        "python",
+        "-m",
+        "pytest",
+        "-q",
+        "-m",
+        "not timed",
+        "-n",
+        "8",
+        "--dist",
+        "loadscope",
+        "--no-loadscope-reorder",
+        "-k",
+        "not (test_stage2_s2_archive_and_obsidian or test_bench_v1 or test_memory_arena or test_init_onboarding or test_stage2 or test_context_dev_connector or test_vault_snapshots)",
+        "memory/tests"
+      ]
+    },
+    {
+      "role": "tests",
+      "argv": [
+        "python",
+        "-m",
+        "pytest",
+        "-q",
+        "-m",
+        "timed",
         "memory/tests"
       ]
     },

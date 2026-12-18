@@ -6,7 +6,7 @@ from collections import defaultdict, deque
 
 from .ingest import decision_section, frontmatter
 from .redact import MARK, scrub
-from .verifier import CONTEXT, DATA_WARNING, HITS, MIN_QUOTE_WORDS, QUOTE_WORDS, Engine, Hit, terms
+from .verifier import BRIEF_NOTES, CONTEXT, DATA_WARNING, HITS, MIN_QUOTE_WORDS, QUOTE_WORDS, Engine, Hit, fold, terms
 
 SYNONYMS = (
     "begin start launch kickoff schedule time clock hour", "alert alarm escalation incident trouble",
@@ -100,7 +100,7 @@ class LinkGraph:
             preferred = decision is not None and begin == decision[0]
             for number in range(begin, end):
                 line = note_lines[number].strip()
-                found = hint is not None and hint.search(line.lower())
+                found = hint is not None and hint.search(fold(line))
                 if not found and preferred in unscored:
                     continue
                 if not line or line.startswith("#") or not words(WIKI.sub("", line)):
@@ -401,7 +401,9 @@ class DiskEngine(Engine):
         linked, checked = self.link_graph.candidates(root, query) if root else ([], set())
         if linked:
             direct, stale = self.search(query, HITS, reference_date=reference_date)
-            if stale or any(hit.replaces for hit in direct):
+            trail = (top_k is None or int(top_k) > 1) and self._trail(
+                query, self.search(query, BRIEF_NOTES, reference_date=reference_date)[0])[0]
+            if stale or any(hit.replaces for hit in direct) or trail and not any("[[" in f.line.text for f in trail.facts):
                 linked = []
         if linked:
             hits = [Hit(key, section, 0.0, 0.0) for key, section in linked]
@@ -429,4 +431,34 @@ class DiskEngine(Engine):
         notes = [self.corpus.notes[k] for k in set(keys)]
         paths = sorted((note.path for note in notes), key=len, reverse=True)
         base = os.path.commonpath([os.path.dirname(note.source.root) for note in notes] or ["/"])
-        return disk_brief(brief, paths, base, max_words)
+        compact = disk_brief(brief, paths, base, max_words)
+        if compact == brief:
+            return brief
+        by_path = {note.path: note for note in notes}
+
+        def trim_span(match):
+            prefix, path, first, last, entry, quote = match.groups()
+            note = by_path.get(os.path.join(base, path))
+            if note is None:
+                return match[0]
+            lines = [" ".join(line.split()) for line in note.lines[int(first) - 1:int(last)]]
+            before_last = " ".join(line for line in lines[:-1] if line)
+            start = before_last.find(quote)
+            if start < 0:
+                return match[0]
+            offset, last_body = 0, None
+            for number, line in enumerate(lines, int(first)):
+                if not line:
+                    continue
+                if not line.startswith("#"):
+                    last_body = number
+                stop = offset + len(line)
+                if stop >= start + len(quote):
+                    if line.startswith("#") and last_body is not None and offset > start:
+                        entry = entry.removesuffix(quote + '"') + quote[:offset - start].rstrip() + '"'
+                        number = last_body
+                    return prefix + (f"-{number}" if number > int(first) else "") + entry
+                offset = stop + 1
+            return match[0]
+
+        return re.sub(r'^(- (.+):(\d+))-(\d+)( \[[^\]\n]*\]\n  "(.*)")$', trim_span, compact, flags=re.M)

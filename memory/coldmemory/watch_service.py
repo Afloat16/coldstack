@@ -15,7 +15,7 @@ import subprocess
 import sys
 import sysconfig
 
-from . import __version__, ingest, init_cmd, sync_cmd
+from . import __version__, active_store, ingest, init_cmd, sync_cmd
 from . import cartridge_spec as spec
 
 LAUNCHD_LABEL = "dev.coldstack.coldmemory.watch"
@@ -484,7 +484,7 @@ def _validate_service_flags(args):
     return selected[0]
 
 
-def _build_watch_command(args, *, store_path, interval, explicit_out, env, python, argv0, which):
+def _build_watch_command(args, *, home_dir, store_path, interval, explicit_out, env, python, argv0, which):
     from . import watch_cmd
 
     argv = _service_argv(python=python, argv0=argv0, env=env, which=which)
@@ -503,7 +503,8 @@ def _build_watch_command(args, *, store_path, interval, explicit_out, env, pytho
             cmd += ["--sessions-out", _check_no_control_chars(str(explicit_out), "sessions-out path")]
     if bool(getattr(args, "quiet", False)):
         cmd.append("--quiet")
-    if bool(getattr(args, "owner_memory", False)):
+    if bool(getattr(args, "owner_memory", False)) or (
+            not getattr(args, "store", None) and str(store_path) != active_store.fallback_store(home_dir, env)):
         cmd.append("--owner-memory")
     for flag, attr in (("--t3-db", "t3_db"), ("--belt", "belt")):
         if getattr(args, attr, None):
@@ -600,6 +601,7 @@ def install_service(
     log_file = paths["log_file"]
     watch_argv = _build_watch_command(
         args,
+        home_dir=home_dir,
         store_path=store_path,
         interval=interval,
         explicit_out=explicit_out,
@@ -677,6 +679,8 @@ def install_service(
                     f"(service file written to {service_file}{extra})"
                 )
 
+    if not dry_run:
+        active_store.save(store_path, home_dir, env_map)
     payload = {
         "version": __version__,
         "action": "install",

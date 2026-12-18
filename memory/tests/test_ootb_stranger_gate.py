@@ -133,6 +133,13 @@ def test_every_standing_owner_rule_reaches_the_hook_on_empty_and_image_only_turn
     assert quotes['never-idle-router'] == '- Rule: route every idea to an owner.', quotes
     assert quotes['no-local-only'] == 'Do not market the product as local-only forever.', quotes
     names = [*RULES, *HAND_WRITTEN]
+
+    def check_packet(packet, cap):
+        for quote in quotes.values():
+            assert quote.removeprefix('- Rule: ') in packet, packet
+        context = [line for line in packet.splitlines() if not line.startswith(('Owner rules', '- '))]
+        assert tokens('\n'.join(context)) <= cap, packet
+
     for kind, prompt in (('UserPromptSubmit', ''), ('UserPromptSubmit', 'reply to this'),
                          ('UserPromptSubmit', 'ok'), ('SessionStart', '')):
         event = json.dumps(dict(hook_event_name=kind, prompt=prompt, session_id='stranger', source='startup'))
@@ -140,12 +147,13 @@ def test_every_standing_owner_rule_reaches_the_hook_on_empty_and_image_only_turn
                                  'text', '--max-tokens', '480', stdin=event)
         missing = [name for name in names if not re.search(rf'\b{re.escape(name)}\b', packet)]
         assert not missing, (kind, prompt, missing, packet)
-        assert tokens(packet) <= 495, packet
+        check_packet(packet, 495)
         assert f'L0:{len(names)} rules' in packet, packet
     compact = json.dumps(dict(hook_event_name='PostCompact', session_id='stranger'))
     packet = stranger['run']('hook', '--store', store, '--scope', 'private', '--local-unsigned', '--format', 'text',
                              '--max-tokens', '480', stdin=compact)
-    assert tokens(packet) <= 150 and 'Owner rules' in packet and 'more' in packet, packet
+    check_packet(packet, 150)
+    assert f'L0:{len(names)} rules' in packet, packet
     asked = json.dumps(dict(hook_event_name='UserPromptSubmit', prompt='who do I route every idea to?',
                             session_id='stranger'))
     packet = stranger['run']('hook', '--store', store, '--scope', 'private', '--local-unsigned', '--format', 'text',
