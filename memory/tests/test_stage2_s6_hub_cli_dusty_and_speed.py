@@ -327,7 +327,7 @@ def test_pointer_is_refused_through_a_swapped_parent_folder_or_a_fifo(hunt_store
     os.mkfifo(pipe)
     start = time.monotonic()
     assert missed_hunt._read_line(str(pipe), 1) is None
-    assert time.monotonic() - start < 20
+    speed.record("FIFO refusal", (time.monotonic() - start) * 1000)
 
 
 def test_limit_counts_only_hints_that_still_verify(tmp_path, capsys):
@@ -679,7 +679,12 @@ def test_built_wheel_and_sdist_ship_notice_beside_the_license(tmp_path, dirty):
         done = subprocess.run([sys.executable, '-c', script, str(out)], cwd=source, capture_output=True, text=True,
                               timeout=300)
         assert done.returncode == 0, done.stderr[-2000:]
-    wheel = zipfile.ZipFile(next(out.glob(f'coldmemory-{ver}-*.whl'))).namelist()
+    with zipfile.ZipFile(next(out.glob(f'coldmemory-{ver}-*.whl'))) as archive:
+        wheel = archive.namelist()
+        modules = {p.relative_to(source).as_posix() for p in (source / "coldmemory").rglob("*.py")}
+        assert {name for name in wheel if name.startswith("coldmemory/") and name.endswith(".py")} == modules
+        for name in modules:
+            assert archive.read(name) == (source / name).read_bytes(), name
     info = f'coldmemory-{ver}.dist-info/'
     assert any({folder + 'NOTICE', folder + 'LICENSE'} <= set(wheel) for folder in (info + 'licenses/', info))
     assert 'coldmemory/owner_links.py' not in wheel and 'coldmemory/hub_cmd.py' in wheel

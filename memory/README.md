@@ -2,7 +2,7 @@
 
 <!-- mcp-name: io.github.coldstack-dev/coldmemory -->
 
-ColdMemory gives any MCP client short answers from your notes and repos. Each answer quotes live files, with the exact path and lines.
+When a new chat starts, your agent can forget a decision or repeat an old rule. ColdMemory gives it the latest decision you recorded and quotes the lines that support an answer. It reads your notes and code from disk so you can check the current text at the cited file and line. A weak match can miss the answer. If there is no verified match, check the source directly.
 
 - **It works today without a GPU.** Disk search and live `file:line` verification are the default.
 - **This public package has no training code.** It indexes, searches, and serves notes from disk using pure Python stdlib, and it can load a pre-built cartridge you already have. Cartridge training lives in the private factory build only and is not included in the public PyPI package.
@@ -10,7 +10,7 @@ ColdMemory gives any MCP client short answers from your notes and repos. Each an
 
 ## Quickstart
 
-Try ColdMemory with zero setup and zero demo files left behind:
+If you have uv, try ColdMemory without leaving demo files behind. Otherwise use the install instructions below and run `coldmemory demo`.
 
 ```bash
 uvx coldmemory demo                       # self-contained temporary demo: decision override, secret redaction, rm forget
@@ -25,7 +25,11 @@ uv tool install coldmemory                # if you have uv
 brew install coldstack-dev/tap/coldmemory # macOS (Homebrew)
 ```
 
-Then index your notes in one command:
+Check the installed version with `coldmemory --version`. PyPI and uvx use published builds. To test a checkout, follow the source instructions below and use that environment's executable for both the CLI and MCP.
+
+To index without editing client settings, run `coldmemory init /path/to/notes --clients none`, then `coldmemory ask "a question about your notes"`. This creates a store and records its location. For local unsigned bundles with at least 2,000 notes, run `coldmemory sync` after adding files or changing other notes. Set `COLDMEMORY_WALK_SECONDS=0` to scan on every request.
+
+Choose one `init` line. Replace `/path/to/notes` with a folder containing Markdown files, or use `--sessions` if you already have local Claude Code or Codex transcripts. The remaining commands are optional examples. Use `connect` with an installed client and run `watch` in a separate terminal (Ctrl-C stops it).
 
 ```bash
 coldmemory init --sessions --apply        # no vault needed: indexes local Claude Code & Codex history, wires MCP + hooks
@@ -42,7 +46,7 @@ coldmemory audit /path/to/notes --json    # read-only conflicts and expired note
 coldmemory audit-mcp                      # audits local MCP configs and estimates tools/list schema tokens (~est, stdlib)
 coldmemory dedup-notes --vault /path/to/notes  # read-only: duplicate/superseded notes, archive only when every fact survives (--apply-archive, --undo)
 coldmemory garden /path/to/notes          # nightly memory gardening audit: contradictions, stale cites, injections, secrets, --quarantine
-coldmemory slim                           # dry run: moves rarely used CLAUDE.md/AGENTS.md sections into ColdMemory notes (--apply, --restore)
+coldmemory slim                           # preview in a folder with CLAUDE.md or AGENTS.md (--apply, --restore)
 coldmemory compact session.jsonl --max-tokens 4000   # long transcript -> briefing of current facts, owner rules, decisions, open blockers, files; JSON receipt on stderr
 coldmemory promote note.md --to-scope team-sales --owner @dana --review-by 2027-01-31   # share a note with a team scope; coldmemory quarantine note --scope team-sales --reason '...' pulls it at once (--restore)
 coldmemory sync-links                     # opt-in: saved links -> local cited notes via Context.dev, then reindex; coldmemory receipts lists applied/failed writes
@@ -89,7 +93,7 @@ to set up.
   corrections appear directly under the excerpt they are about. A message too unclear to apply is named beside the total.
 
 A question that does not map onto your records goes to the normal search, and a filter word it could not apply is named.
-The first count or list question in a process reads every note once, which took about 3 seconds for 5,000 notes on 2026-12-16. Above
+The first count or list question in a process reads every note once. Above
 10,000 notes `memory_ask` skips that read until `memory_query` has done it.
 
 Two extra tools are off by default to keep the tool list short. Add them with
@@ -125,9 +129,10 @@ All examples below use `STORE="${XDG_DATA_HOME:-$HOME/.local/share}/coldmemory"`
 <summary>Install from a local source checkout (including PEP 668 / offline Linux hosts)</summary>
 
 ```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install --no-deps -e .
-.venv/bin/coldmemory init /path/to/notes
+# From coldstack/memory
+python3 -m venv .venv && . .venv/bin/activate
+python -m pip install --no-deps -e .
+coldmemory init /path/to/notes
 ```
 
 For offline installs where `setuptools>=70.1` (which includes `bdist_wheel`) is already on the host, create the venv with `python3 -m venv --system-site-packages .venv` and pass `--no-build-isolation` to `pip install` (or install a prebuilt wheel with `--no-deps`).
@@ -153,9 +158,9 @@ Ask about a day, like "what was I working on on October 15th?", "what did I do y
 
 ## Serve a signed scope
 
-Scopes isolate what one ColdMemory server process can read (for example, a `public` server process never opens `private` bundles). They do not protect against other programs running as the same OS user; use separate OS accounts for an OS-level boundary.
+A `public` server process never opens `private` bundle content files. It reads revision pointers and manifests, which may include source paths, to select bundles. Give each client a separate store and use separate OS accounts for an OS-level boundary.
 
-Provision keys once on the signer. Keep the public-key copies used by the server outside the bundle store. The policy file contains a `mosaics` array. Each rule has an `entity` string and at least two distinct `facts` strings. Use the review and custody guidance in [THREAT_MODEL.md](https://github.com/coldstack-dev/coldstack/blob/main/memory/THREAT_MODEL.md).
+Set `STORE` to your private store directory, `REVIEWED_EXPORT` to your reviewed Notion export and `RELEASE_POLICY` to the policy JSON file. Provision keys once on the signer. Set `PUBLIC_TRUST_PEM` to the server's trusted copy of `public/trust.pem`, outside the bundle store. The policy file contains a `mosaics` array. Each rule has an `entity` string and at least two distinct `facts` strings. Use the review and custody guidance in [THREAT_MODEL.md](https://github.com/coldstack-dev/coldstack/blob/main/memory/THREAT_MODEL.md).
 
 For separate client folders, compile each into its own signed scope with `{"mosaics": [], "require_classification": true}`. Each note must have one simple frontmatter field matching the scope, such as `classification: birch`. Mount it as `birch:ro,explicit` and pass `scope="birch"` to `memory_ask`. A rejected compile leaves the previous revision active. Omitting the flag or setting it to false preserves the existing default. The check trusts the label. It cannot detect a wrongly labelled note or separate clients in an unmarked shared bundle.
 
@@ -172,7 +177,7 @@ Recompile legacy bundles from reviewed sources to migrate. Restart each client w
 
 ### Scope stacks
 
-One server can mount an ordered stack of scopes, each with its own trust key. A spec is `name[:rw|ro][,auto|fallback|explicit]`; a bare name means `rw,auto`, so `--scope private` works as before. Repeat `--scope` or separate specs with commas:
+One server can mount an ordered stack of scopes, each with its own trust key. A spec is `name[:rw|ro][,auto|fallback|explicit]`. A bare name means `rw,auto`, so `--scope private` works as before. The following example assumes you have already compiled bundles for these scopes and set each PEM variable to its matching public key path.
 
 ```bash
 python3 -m coldmemory.mcp_server --store "$STORE" --scope coldvoice:rw,auto --scope orch:ro,auto \
@@ -224,7 +229,7 @@ coldmemory sync-workspace ~/projects   # a repo, or a folder of repos
 coldmemory audit-rules --days 7        # list stale rules; changes nothing
 ```
 
-`sync-workspace` records which branch and folder of each repo is live and which repos are retired, so `coldmemory brief` and the prompt hook say it before an agent edits a file. It reads git and deploy files only, and never fetches or writes to a repo. A branch is live when a deploy workflow or `deploy.sh` names it, or when at least two merges landed on it a day or more after the default branch's last commit. If a branch only has newer commits, it asks which one is live. A repo is retired when the top of its README, AGENTS.md or CLAUDE.md says so, for example `DEPRECATED: DO NOT USE THIS REPO`. It also reports repos with more than 30 local branches or with worktrees that are missing or idle for 14 days.
+`sync-workspace` records which branch and folder of each repo is live and which repos are retired, so `coldmemory brief --scope private` and the prompt hook say it before an agent edits a file. It reads git and deploy files only, and never fetches or writes to a repo. A branch is live when a deploy workflow or `deploy.sh` names it, or when at least two merges landed on it a day or more after the default branch's last commit. If a branch only has newer commits, it asks which one is live. A repo is retired when the top of its README, AGENTS.md or CLAUDE.md says so, for example `DEPRECATED: DO NOT USE THIS REPO`. It also reports repos with more than 30 local branches or with worktrees that are missing or idle for 14 days.
 
 The facts are one ledger decision, `workspace-truth`; when they change, the old version moves to history. Folders you pass stay tracked (`--only` replaces the list). `coldmemory watch` with owner memory on checks them again every 15 minutes and adds the repos of recent T3 threads. Without the watcher, run the command again yourself: after a day the hook line says the check may be out of date.
 
@@ -232,7 +237,7 @@ The facts are one ledger decision, `workspace-truth`; when they change, the old 
 
 ### Claude Code and Codex sessions
 
-Use a separate bundle `--id` (such as `sessions`) so compiling transcripts does not replace your `work` bundle, or pass both `--source` flags together:
+If you have local transcripts, use a separate bundle `--id` (such as `sessions`) so compiling transcripts does not replace your `work` bundle, or pass both `--source` flags together:
 
 ```bash
 python3 -m coldmemory sessions
@@ -262,36 +267,36 @@ coldmemory sync-notion --out ~/.local/share/coldmemory-notion --database-id "<da
 coldmemory init --notion --notion-out ~/.local/share/coldmemory-notion
 ```
 
-- **Zero recall slowdown:** Notion pages are mirrored into plain local Markdown files with YAML frontmatter and indexed as a normal `notion:` source, leaving ColdMemory's recall path untouched. Notion pages larger than 1 MiB are truncated with an explicit warning so they remain indexable.
+- **Local search:** Notion pages are mirrored into plain local Markdown files with YAML frontmatter and indexed as a normal `notion:` source. Notion pages larger than 1 MiB are truncated with an explicit warning so they remain indexable.
 - **Mirror sync vs `--reindex`:** Running `coldmemory sync-notion` without `--reindex` updates and deletes Markdown files in the local mirror folder only (unchanged pages are skipped without refetching blocks, and archived, trashed, deleted, or unshared pages are removed from the mirror). Add `--reindex` to also refresh matching local unsigned private bundles right away (or clear an unsigned bundle if its last mirrored note was retired). Signed (`v2`) and trained bundles are never modified automatically by `--reindex` (a warning is printed instead); recompile and sign a new revision explicitly to update signed scopes.
 - **Token safety:** Pass your token through `COLDMEMORY_NOTION_TOKEN`, `NOTION_TOKEN`, a custom `--token-env VAR`, or an owner-only `chmod 600` JSON file at `~/.config/coldmemory/notion.json` (`{"token": "..."}`). Tokens are never written to Markdown or sync state, and requests only talk to `https://api.notion.com` with redirects disabled.
 
 | Client | Name to use | Where the output goes | Checked so far |
 |---|---|---|---|
-| Claude Code | `claude-code` | Run the printed command | Matches `claude mcp add-json --help`; same server settings tried live through `--mcp-config` |
+| Claude Code | `claude-code` | Run the printed command | Check the command with `claude mcp add-json --help` |
 | Claude Desktop | `claude-desktop` | `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS) or `${XDG_CONFIG_HOME:-~/.config}/Claude/claude_desktop_config.json` (Linux) | Valid JSON; server launch verified in tests |
 | T3 Code | `t3-code` | Pass the JSON to `t3_mcp_server_update` | Matches the tool's schema |
-| Codex | `codex` | `~/.codex/config.toml` | Valid TOML; same server settings tried live through `-c` overrides |
+| Codex | `codex` | `~/.codex/config.toml` | TOML configuration |
 | Cursor | `cursor` | `~/.cursor/mcp.json` | Valid JSON; server launch verified in tests |
 | Cline | `cline` | Cline MCP settings JSON (`mcpServers`) | Valid JSON; server launch verified in tests |
 | Goose | `goose` | `goose configure` -> Command-line Extension | Command format verified; server launch verified in tests |
 | Antigravity | `antigravity` | Its MCP config, under `mcpServers` | Valid JSON; location unconfirmed |
-| OpenBot | `openbot` | Desktop app: Settings → MCP servers → Connect to a custom MCP; copy each printed field into the matching box | Same server settings tried live in OpenBot 0.84.0 with a Claude agent |
-| Grok CLI | `grok` | `~/.grok/config.toml` (or `./.grok/config.toml`) | Valid TOML; same server settings tried live in Grok CLI 1.0.100; `grok mcp list` (1.0.104) reads the `init` output |
+| OpenBot | `openbot` | Desktop app: Settings → MCP servers → Connect to a custom MCP; copy each printed field into the matching box | Manual entry |
+| Grok CLI | `grok` | `~/.grok/config.toml` (or `./.grok/config.toml`) | Check with `grok mcp list` |
 
-Tests start the server with the settings from all ten snippets. T3 Code, Claude Desktop, Cursor, Cline, Goose and Antigravity have not been tried inside their desktop apps.
+Tests start the server with the settings from all ten snippets. Confirm the connection inside your client after setup.
 
 ### Share one vault between Claude Code and Codex
 
 Point both clients at the same store. With `COLDMEMORY_WALK_SECONDS=0` in a local unsigned store (`--local-unsigned`), a note one agent writes is returned by the other agent's next `memory_ask` call with its `file:line`. Once a note is edited, superseded or deleted, `memory_ask` stops returning the old text for both. A server started with `COLDMEMORY_WALK_SECONDS` rescans the sources at most that often, so it may find a new file only at its next scan. The demo starts a fresh server for every step. A signed store holds new and changed notes back until you compile the next signed revision.
 
-From a GitHub source checkout (`coldstack/memory`), run the cross-tool demo script without changing either client's settings:
+From a GitHub source checkout (`coldstack/memory`), run the cross-tool demo script without changing either client's settings. Both CLIs must be installed and signed in. The demo makes model calls on both accounts.
 
 ```bash
 tools/cross_tool_demo.sh "$(mktemp -d)"
 ```
 
-The script runs Claude Code (`claude -p`) and Codex (`codex exec`) headless and passes the server settings as one-off flags. It makes model calls on both accounts. It runs six steps:
+The script runs Claude Code (`claude -p`) and Codex (`codex exec`) headless and passes the server settings as one-off flags. It runs six steps:
 
 1. Claude Code writes a note.
 2. Codex quotes it.
@@ -304,7 +309,7 @@ It checks that each `memory_ask` call asked the same Kestrel question, checks th
 
 ### Session brief for Claude Code
 
-`coldmemory brief` prints at most 250 tokens: a header, then the newest rule and decision lines, each as `file:line "quote"`. It reads the files from disk every time it runs, so a deleted, edited, superseded or revoked note drops out of the next brief. In a signed store, a new or edited note, including a new note that supersedes an older one, enters the brief only once a new signed revision is compiled. A `--local-unsigned` store is your own single scope and needs no setup. For a signed store it checks `--scope` against `COLD_ALLOWED_SCOPES` (default `public`) before it opens any store, and prints nothing when the scope is denied or the trust key fails.
+For the default local store, run `coldmemory brief --scope private`. The brief includes a header and the newest rule and decision lines as `file:line "quote"`, up to an estimated 250 tokens. It reads the files from disk every time it runs, so a deleted, edited, superseded or revoked note drops out of the next brief. In a signed store, a new or edited note, including a new note that supersedes an older one, enters the brief only once a new signed revision is compiled. A `--local-unsigned` store is your own single scope and needs no setup. For a signed store it checks `--scope` against `COLD_ALLOWED_SCOPES` (default `public`) before it opens any store, and prints nothing when the scope is denied or the trust key fails.
 
 ```bash
 python3 -m coldmemory.hooks_snippet claude-code --hooks --store "$STORE" --scope public --trust-key "public=$PUBLIC_TRUST_PEM"
@@ -314,7 +319,7 @@ Merge the printed `hooks` into `.claude/settings.json`. `SessionStart` (startup,
 
 ### Decision ledger and push (NOW)
 
-Two layers, both on by default. The full archive (notes, repos, session transcripts and every owner message) answers any question with `file:line` quotes. The decision ledger answers "what is in force now". Each scope except `public` has its own, in `<store>/_ledger/<scope>/`, with one file per decision key (`<key>.md`) holding the owner's words with secrets redacted, whitespace collapsed to one line and anything past 1,500 characters cut. Writing the same key again moves the old file to `history/` with `superseded_by:` and links the new one with `supersedes:`, so a replaced rule is never served as current. `rm _ledger/<scope>/<key>.md` forgets it.
+Two layers, both on by default. The full archive (notes, repos, session transcripts and every owner message) searches for relevant `file:line` quotes. The decision ledger answers "what is in force now". Each scope except `public` has its own, in `<store>/_ledger/<scope>/`, with one file per decision key (`<key>.md`) holding the owner's words with secrets redacted, whitespace collapsed to one line and anything past 1,500 characters cut. Writing the same key again moves the old file to `history/` with `superseded_by:` and links the new one with `supersedes:`, so a replaced rule is never served as current. `rm _ledger/<scope>/<key>.md` forgets it.
 
 ```bash
 python3 -m coldmemory decide --store "$STORE" model-routing "New builders use Opus 5.5; Sol and Astra review."
@@ -324,7 +329,7 @@ python3 -m coldmemory decisions --store "$STORE"
 python3 -m coldmemory.hooks_snippet claude-code --push --local-unsigned --store "$STORE"
 ```
 
-Keep each client's brand facts in a separate store. Record the approval reference and the first date the fact must no longer be used.
+Set `CLIENT_STORE` to a separate private store directory for each client's brand facts. Record the approval reference and the first date the fact must no longer be used.
 
 ```bash
 coldmemory decide --store "$CLIENT_STORE" brand-offer "The summer offer is 15% off." \
@@ -337,7 +342,7 @@ coldmemory recall --store "$CLIENT_STORE" "What is the summer offer?" --json
 `decide --if-current "<the words you last read>"` replaces a decision only if those words are still the one in force; if another agent changed or forgot it first, nothing is written and the command exits non-zero, naming the current words so you can read them again. A note line `depends: <key>` (or `depends: key-a, key-b`, also in frontmatter) or `decide --depends <key>` links it to decisions by hand; nothing is guessed from prose. When a linked decision, or one it depends on, is replaced or forgotten after the note was last saved, `ask` puts `[check: <key> changed]` (or `forgotten`) under that quote until the note is saved again, reading only the scopes the caller can read. `decide`, `decisions` and `forget` take `--scope` (default `private`). Merge the printed hooks into `.claude/settings.json` (or the Codex hooks file) instead of `--hooks`, not alongside it. Like `brief`, a `--local-unsigned` store needs no setup, and for a signed store the hook does nothing unless its scope is listed in `COLD_ALLOWED_SCOPES` in the client's environment. The ledger is your own local data and is not signed; a trust key covers only the archive quotes. The hooks work as follows:
 
 - **Session start and after every compaction.** `SessionStart` sends NOW: the decisions in force, newest first, capped at an estimated 550 tokens including a count of what did not fit. A compaction starts a new `compact_epoch`, resets the seen set, and sends NOW again: at once on `SessionStart` with source `compact`, or on the next prompt after `PostCompact`. Both events with no prompt between them count as one compaction. NOW comes with a `RETRACTED` line for every decision this session saw that has since been deleted. A retraction that does not fit is sent on a later turn.
-- **Every prompt.** `UserPromptSubmit` sends an estimated 350 tokens at most: changed decisions, retractions, and up to five new `file:line` quotes for the prompt from the ledger and the archive. A quote longer than 400 characters is cut, and its `file:line` holds the rest. The hook records the prompt, then normally answers in milliseconds; when `coldmemory watch` is running, the watcher answers first and records the prompt right after. If the search for notes hangs, the hook stops it within 4.5 seconds, or your own `--deadline`, and says so in one line. If Git hangs while a new session starts, the prompt is saved but its answer may not arrive. A prompt can still be lost if you stop `coldmemory watch` while its ledger is locked. Token counts are estimates (the larger of words plus punctuation and characters / 3), not a client's tokenizer.
+- **Every prompt.** `UserPromptSubmit` sends an estimated 350 tokens at most: changed decisions, retractions, and up to five new `file:line` quotes for the prompt from the ledger and the archive. A quote longer than 400 characters is cut, and its `file:line` holds the rest. The hook records the prompt, then normally answers in milliseconds; when `coldmemory watch` is running, the hook waits for the watcher to confirm the save. If the search for notes hangs, the hook stops it within 4.5 seconds, or sooner if you set a shorter `--deadline`, and says so in one line. If Git hangs while a new session starts, the prompt is saved but its answer may not arrive. If the watcher stops or cannot confirm the save in time, the hook warns you to check the ledger before retrying. Token counts are estimates (the larger of words plus punctuation and characters / 3), not a client's tokenizer.
 - **Capture.** The same hook first appends each owner prompt, secrets redacted, to `_ledger/<scope>/turns.jsonl`, so the query tool finds it at once. The same prompt from the same session within two minutes is stored and applied once, and a turn older than the decision in force never replaces it. Lines starting `remember:`, `rule:` or `decided: <key>: <words>` become decisions, and a `why not:` or `rejected:` line under one is kept as an option the owner ruled out (`decide --why-not`, repeatable). Ruled-out options (up to 8, 300 characters each) are written one per line in the decision file. `memory_ask` cites each by `file:line`, and NOW lists them after the decision with the `file:line` of the first. A new version of a decision carries only its own. A short "yes, do it" keeps the end of the proposal it answered. A message relayed from another agent is not captured.
 - **Before a compaction (opt-in).** `--push --pre-compact` adds a `PreCompact` hook. It reads the last 256 KiB of the transcript, writes every recent owner turn holding a marked line to the ledger at that turn's own time (no model calls; a turn already kept is not applied again), and shows the user a one-line `systemMessage` counting the decisions and ruled-out options on disk. A turn this session already kept in `turns.jsonl` is never applied again, so a decision forgotten since stays forgotten. Without the flag the printed hooks are unchanged.
 - **Related prior notes.** On a normal prompt of a local unsigned private store, the live-card hook also searches the private notes bundle with the prompt plus the last two prompts and the last assistant reply, and when one note section shares at least 3 uncommon words with them (never on routine commands such as `run the tests` or `ok`) it adds up to two `Related prior notes (ColdMemory):` lines with `file:line`, re-read from disk and secrets removed, in room taken from the names-only rule list (never from rules with a shouted NEVER/MUST/ALWAYS) and never in the 150-token PostCompact card.
@@ -387,7 +392,7 @@ The server also answers MCP `resources/list` and `resources/read` for three read
 
 ### Optional CPU hybrid retrieval
 
-Search is pure Python by default and needs no extra packages. To add a local dense index, install the optional extra (`pip install ".[hybrid]"` for `numpy`, `onnxruntime` and `tokenizers`), download an ONNX embedding model with its `tokenizer.json`, and set these variables in the server environment:
+Search is pure Python by default and needs no extra packages. To add a local dense index, install the optional extra from `coldstack/memory` with `pip install ".[hybrid]"` (for the 0.7.4 package use `pip install "coldmemory[hybrid]==0.7.4"`, which includes the `tokenizers<1` constraint), download an ONNX embedding model with its `tokenizer.json`, and set these variables in the server environment:
 
 | Variable | Effect |
 |---|---|
@@ -431,7 +436,7 @@ Limits to know about:
 - **If your agent runs in the cloud, its provider receives the returned brief,** including its quotes and paths.
 - Redaction uses patterns. It can miss secrets written as ordinary words and unlabelled hex strings.
 - `--scope` limits what one server process can read. It doesn't protect against other programs running as the same OS user. Use separate OS accounts for a real boundary.
-- Deleting a note removes it from live answers, but not from trained weights or kept revisions. Build and train a clean bundle, then remove the old revisions.
+- Deleting a note removes it from live answers, but not from trained weights or kept revisions. Recompile the local index and review retained revisions. Replace any affected trained cartridge separately.
 - Folders are `0700` and files are `0600` on Linux and macOS. Windows doesn't enforce those modes.
 
 ## Serving a pre-built cartridge (optional)
@@ -439,10 +444,10 @@ Limits to know about:
 The public PyPI/open-core package does not include cartridge training code (training lives in the private factory build only). If you already have a signed cartridge revision (`<revision>/<id>.cold/adapter.gguf`) and a local `llama-server`, you can activate it and point MCP at it:
 
 ```bash
-coldmemory activate --store ~/.local/share/coldmemory --id obsidian --revision <revision>
+coldmemory activate --store ~/.local/share/coldmemory --id obsidian --revision "${REVISION:?Set REVISION to your signed revision ID}"
 ```
 
-Add `--backend llama-server --url http://127.0.0.1:8090` to the client's server arguments when serving that cartridge. Run `coldmemory activate` without `--revision` to return to the previous live revision.
+Add `--backend llama-server --url http://127.0.0.1:8090` to the client's server arguments when serving that cartridge. If a previous revision exists, run `coldmemory activate --store ~/.local/share/coldmemory --id obsidian` to return to it.
 
 ## Refreshing your index
 
@@ -452,7 +457,7 @@ Use `coldmemory sync` or `coldmemory watch` to keep your local bundles fresh, or
 
 - It polls every 5 seconds (`--interval`), and every second for a short while after a change. Run `pip install watchfiles` to start on file events instead; the 5 second look stays as a safety net.
 - A burst of saves becomes one update, about a quarter second after the last save.
-- It re-reads only new and changed notes and keeps the parsed notes in memory (about 360 MB for 50,000 short notes). The search index is still rebuilt in full after an edit, which takes many seconds in a vault of 5,000 notes. The watcher rests as long as its last update took, so it never works more than half the time.
+- It re-reads only new and changed notes and keeps the parsed notes in memory. Memory use grows with the size of the vault. The search index is still rebuilt in full after an edit, which takes many seconds in a vault of 5,000 notes. The watcher rests as long as its last update took, so it never works more than half the time.
 - It watches the same files the index holds: hidden files, temp files and folders such as `node_modules` are left out. `.gitignore` applies to `repo:` sources, not to plain note folders.
 - One watcher runs per store. The lock ends with the process, so a crash never blocks the next start. `SIGTERM` and Ctrl-C let a running update finish; a second one stops it at once.
 
@@ -464,7 +469,7 @@ Notes saved by agents stay queued until you review and approve them, and only wh
 
 ```bash
 coldmemory queue --store ~/.local/share/coldmemory --id work
-coldmemory approve --store ~/.local/share/coldmemory --id work <entry>
+coldmemory approve --store ~/.local/share/coldmemory --id work "${ENTRY:?Set ENTRY to the reviewed queue item ID}"
 ```
 
 ## Files and compatibility
@@ -476,7 +481,7 @@ coldmemory approve --store ~/.local/share/coldmemory --id work <entry>
 <store>/<id>/queue.jsonl                     notes waiting for approval
 <store>/<id>/<revision>/memory.json          base model, source hashes, build time, scope and file hashes
 <store>/<id>/<revision>/graph.json           links, backlinks and compile-time file hashes
-<store>/<id>/<revision>/{train,val}.jsonl    training rows, empty unless built by train or compile --training-data
+<store>/<id>/<revision>/{train,val}.jsonl    optional rows from compile --training-data
 <store>/<id>/<revision>/SHA256SUMS
 <store>/<id>/<revision>/<id>.cold/           signed five-file v2 cartridge, only after training
 ```
@@ -485,13 +490,14 @@ Private cartridges say `"kind": "memory"` and `"license": {"adapter": "private-l
 
 ## Test and benchmark
 
-Run these from a source checkout (the test suite and `coldmemory.benchmark` read `tests/fixtures/`):
+Run these from `coldstack/memory` with your virtual environment active (the test suite and `coldmemory.benchmark` read `tests/fixtures/`). To save results, append `--out DIR` to `bench_v1` or `--out FILE` to the compaction benchmark.
 
 ```bash
+python3 -m pip install --no-compile "setuptools>=70.1" -r requirements-test.txt
 PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q -rs -p no:cacheprovider tests
 PYTHONDONTWRITEBYTECODE=1 python3 -m coldmemory.benchmark
-PYTHONDONTWRITEBYTECODE=1 python3 -m coldmemory.bench_v1 [--out <DIR>]
-PYTHONDONTWRITEBYTECODE=1 python3 benchmarks/compaction_retention_bench.py [--out <FILE>]
+PYTHONDONTWRITEBYTECODE=1 python3 -m coldmemory.bench_v1
+PYTHONDONTWRITEBYTECODE=1 python3 benchmarks/compaction_retention_bench.py
 sha256sum -c SHA256SUMS
 ```
 
@@ -501,7 +507,7 @@ sha256sum -c SHA256SUMS
 - `coldmemory.bench_v1` generates a 291-file synthetic company (about 44,700 tokens across two Obsidian vaults, a Notion export and two git repos) from a fixed seed. It scores Full context, naive BM25 RAG, a tuned hybrid and ColdMemory on 100 questions in four families (paraphrase multi-hop, marked and unmarked supersession, disk grounding after edits, and 20 planted canary secrets with 20 permitted controls), plus token cost measured across all 100. `--out` also writes the corpus, questions, results and `SHA256SUMS`. Results: [docs/bench-v1.md](https://github.com/coldstack-dev/coldstack/blob/main/memory/docs/bench-v1.md). Answers quote absolute paths and the brief limit counts them, so the bench builds its corpus under `/tmp` when it is writable, ignoring `TMPDIR`. A fixed short prefix keeps the committed report reproducible on hosts with writable `/tmp`. Other temporary directory paths can change which evidence fits.
 - `benchmarks/compaction_retention_bench.py` generates 20 seeded synthetic transcripts (100k to 1M characters, JSONL, Markdown and plain text) in which values change mid-session, the owner corrects and retires rules, blockers open and close, and the assistant floats wrong guesses. It checks that `coldmemory compact` keeps every final value, active rule, decision, open blocker and named file (target at least 95%), lets no superseded value, guess, retired rule or resolved blocker through (target 0%) and cuts tokens at least 8x. The engine matches fixed phrasings (`set X to Y`, `X = Y`, `X should be Y`, `Decision:`, `Blocked on:`, `Resolved:`), so the bench measures those phrasings, not every way a person states a change.
 - When a long path would push evidence past the brief limit, citations become relative to a `Paths are relative to <dir>` line at the top of the answer.
-- The disk backend scores 20/20 on paraphrase multi-hop. When a question names one note by its title, alias or metadata and that note only links to the facts, it follows wikilinks, backlinks and shared aliases, tags and entities for up to two hops, then quotes the best-matching live lines.
+- In the published synthetic run, ColdMemory passed 96 of 100 questions, including 20 of 20 on paraphrase multi-hop. When a question names one note by its title, alias or metadata and that note only links to the facts, it follows wikilinks, backlinks and shared aliases, tags and entities for up to two hops, then quotes the best-matching live lines.
 - When the matching line sits deep inside a long block, such as one key in a YAML map, the quote starts at that line instead of at the top of the block.
 - Direct search checks strong matches for unmarked contradictions. For linked notes, the disk backend checks pairs whose shorter title contains only terms found in the longer title. On Bench v1, 1 of 4 ties and 1 of 4 wording-based changes go unflagged.
 
@@ -509,6 +515,6 @@ sha256sum -c SHA256SUMS
 
 ```sh
 python -m coldmemory --help
-python -m pip install --no-compile -r requirements-test.txt
+python -m pip install --no-compile "setuptools>=70.1" -r requirements-test.txt
 python -m pytest -q
 ```

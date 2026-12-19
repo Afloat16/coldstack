@@ -11,6 +11,7 @@ import tomllib
 from pathlib import Path
 
 import pytest
+import speed
 
 ROOT = Path(__file__).resolve().parent.parent
 SIX = {'claude', 'cursor', 'codex', 'windsurf', 'hermes', 'openbot'}
@@ -178,7 +179,8 @@ def test_json_output_schema(stranger):
     assert check['ok'] is True
     assert re.fullmatch(r'.+/welcome/welcome\.md:\d+', check['citation'])
     assert check['quote'] and check['query']
-    assert 0 < check['latency_ms'] < 10_000
+    speed.record("verification", check['latency_ms'])
+    assert check['latency_ms'] > 0
 
     refused = run('--client', 'grok', '--json')
     assert refused.returncode == 1

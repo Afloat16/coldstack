@@ -1,7 +1,7 @@
 # Standing-rule ranking benchmark
 
 Do the owner's standing rules that matter for a prompt reach the agent? Offline: no model, no network, a throwaway
-vault in a temp folder.
+vault in a temp folder. Every name, client, machine and date in vault.json is invented.
 
 `vault.json` holds 40 rules in force (global, task, project, hardware and client rules, two written as hand notes
 with bold `**Rule:**` labels), 5 stale ones (3 superseded, 2 expired), 4 ledger decisions, day-by-day streams for five

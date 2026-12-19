@@ -35,6 +35,18 @@ jobs:
           python -m venv /tmp/smoke-venv
           /tmp/smoke-venv/bin/python -m pip install --no-deps dist/coldmemory-*.whl
           /tmp/smoke-venv/bin/coldmemory --help
+          version=$(/tmp/smoke-venv/bin/coldmemory --version)
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            test "v${version#coldmemory }" = "$GITHUB_REF_NAME"
+          fi
+          /tmp/smoke-venv/bin/python - <<'PY'
+          from pathlib import Path
+          import coldmemory
+          def modules(root):
+              return {p.relative_to(root): p.read_bytes() for p in root.rglob("*.py")}
+          if modules(Path(coldmemory.__file__).parent) != modules(Path("memory/coldmemory")):
+              raise SystemExit("Installed wheel differs from the checkout")
+          PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: coldmemory-dist

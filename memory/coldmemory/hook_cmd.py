@@ -864,6 +864,8 @@ def _execute_hook(args, stdin_text=None, *, _min_tokens=40):
         raise ValueError("--max-tokens must be between 40 and 1000")
     if not (0.01 <= args.deadline <= 30.0):
         raise ValueError("--deadline must be between 0.01 and 30.0 seconds")
+    if args.prompt is None:
+        args.deadline = min(args.deadline, HOOK_SECONDS)
 
     from . import push
 
@@ -1250,7 +1252,7 @@ def build_parser():
                         help=f"token budget for optional context (default: {DEFAULT_MAX_TOKENS}). "
                              "Standing owner rules always ship in full")
     parser.add_argument("--deadline", type=float, default=None,
-                        help=f"fail-open timeout in seconds (default: {DEFAULT_DEADLINE}); "
+                        help=f"fail-open timeout in seconds (default: {DEFAULT_DEADLINE}, also the maximum for stdin hooks); "
                              "with --format antigravity it also bounds L3 quotes, which otherwise get 0.45")
     parser.add_argument("--prompt", help="run direct auto-recall for a prompt string instead of reading hook JSON on stdin")
     parser.add_argument("--event", choices=_VALID_EVENTS, default="UserPromptSubmit",

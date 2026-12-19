@@ -48,7 +48,9 @@ def test_coldmemory_version_and_hygiene_parity_across_manifests():
     assert plugin["version"] == ver
 
     marketplace = json.loads((ROOT / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
-    assert marketplace["plugins"][0]["version"] == ver
+    assert marketplace["version"] == marketplace["plugins"][0]["version"] == ver
+    mcp = json.loads((ROOT / ".mcp.json").read_text(encoding="utf-8"))
+    assert f"coldmemory=={ver}" in mcp["mcpServers"]["coldmemory"]["args"]
 
     svg = (ROOT / "docs" / "assets" / "coldmemory-demo.svg").read_text(encoding="utf-8")
     assert f"coldmemory {ver}" in svg or f"v{ver}" in svg

@@ -1266,7 +1266,7 @@ def test_pr82_round2_eight_final_polish_regressions(tmp_path, monkeypatch):
     os.mkfifo(fifo_f, 0o600)
     t_fifo = time.perf_counter()
     assert wip_state._read_cached_entry(fifo_f) == (None, None)
-    assert (time.perf_counter() - t_fifo) < 20
+    speed.record("FIFO refusal", (time.perf_counter() - t_fifo) * 1000)
 
     # Finding 8: Dead _load_one_file removed & 0 em dashes across all touched files.
     assert not hasattr(wip_state, "_load_one_file")

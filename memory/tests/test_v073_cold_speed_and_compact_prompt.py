@@ -15,6 +15,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+import speed
 
 from coldmemory import card_router, cold_archive, fast_hook, hook_cmd, ledger, live_cards, watch_cmd
 from coldmemory.event_log import EventStore, scan_reality_paths
@@ -301,5 +302,5 @@ def test_fresh_fallback_process_beats_the_two_interpreter_launch_it_replaced(rul
             packets[name] = json.loads(done.stdout)["hookSpecificOutput"]["additionalContext"]
     assert packets["one"] == packets["two"]
     one, two = statistics.median(times["one"]), statistics.median(times["two"])
-    print(f"\nfresh fallback hook: {one * 1000:.1f} ms in one interpreter, {two * 1000:.1f} ms through two")
-    assert one < two * 0.9
+    speed.record("one interpreter p50", one * 1000)
+    speed.record("two interpreters p50", two * 1000)

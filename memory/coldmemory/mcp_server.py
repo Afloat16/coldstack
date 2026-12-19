@@ -21,7 +21,7 @@ from .multihop_retriever import DiskEngine, frame_excerpts
 from .redact import scrub
 from . import plain_error
 from .scope_keys import anchors
-from .verifier import (CHAIN_HOPS, NO_MATCH, WEAK, Changing, Engine, dependencies, keep_named, make_backend,
+from .verifier import (CHAIN_HOPS, NO_MATCH, WEAK, Changing, Engine, answer_time, dependencies, keep_named, make_backend,
                        names_in, newer_answer, terms, upstream_changed)
 from . import records, zoom_map
 
@@ -751,6 +751,7 @@ class Server:
                                 [source for engine in self._in(scopes) for source in engine.bundle.sources])
         return answer if stamped == answer else _fit(stamped, max(1, room))
 
+    @answer_time
     def memory_ask(self, query, cartridge="auto", max_words=180, scope=None):
         tiers = self._tiers(scope, cartridge, indexed=not records._LISTING.search(query))
         from . import day_lookup
@@ -975,6 +976,7 @@ class Server:
                     cited[slot].add(key)
         return lines, cited
 
+    @answer_time
     def memory_locate(self, topic, top_k=5, scope=None):
         answer = NO_MATCH
         for names in self._tiers(scope, indexed=True):

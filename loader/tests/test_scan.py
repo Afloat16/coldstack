@@ -1,6 +1,8 @@
 """Tests for zero-dependency static GGUF security scanner (`cold-cartridge scan`)."""
 import json
 import struct
+import subprocess
+import sys
 import urllib.error
 from pathlib import Path
 
@@ -1251,6 +1253,19 @@ def test_scan_hf_review_regressions_pin_mismatch_nested_automap_false_and_dir_re
     dir_txt = scan.format_report(scan.scan_directory(local_dir))
     assert "STATUS: CLEAN (directory)" in dir_txt
     assert "bundled binaries" not in dir_txt
+
+
+def test_scan_module_matches_cli_for_pickle_folder(tmp_path, capsys):
+    (tmp_path / "weights.bin").write_bytes(b"pickle")
+    assert cli.main(["scan", str(tmp_path)]) == 2
+    expected = capsys.readouterr()
+    result = subprocess.run(
+        [sys.executable, "-m", "cold_cartridge.scan", str(tmp_path)],
+        cwd=Path(scan.__file__).resolve().parents[1], capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 2
+    assert result.stdout == expected.out
+    assert result.stderr == expected.err
 
 
 def test_pickle_folder_is_incomplete_and_text_names_file(tmp_path, capsys):

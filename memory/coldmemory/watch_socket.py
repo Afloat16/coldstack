@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 
 from . import card_router, cold_archive
+from .fast_hook import UNCONFIRMED
 from .limits import NOTICE, SAFETY_MS, WATCHER_SECONDS
 
 
@@ -48,7 +49,7 @@ def query_watch_socket(store, req, timeout_ms=WATCHER_SECONDS * 1000):
             result = json.loads(response)
             return result['packet'] if isinstance(result.get('packet'), str) else None
     except (OSError, ValueError, KeyError):
-        return None
+        return UNCONFIRMED if isinstance(req.get('capture'), dict) else None
 
 
 WHISPER_BUDGET_MS = SAFETY_MS
@@ -266,7 +267,8 @@ class WatchSocket:
                 push._save_state(state_path, state)
                 hook_cmd._record_hook_usage(name, self._store, 'private', text, hook_cmd._provider(args, event, env), env=env)
                 if capture:
-                    threading.Thread(target=self.capture, args=(capture, env), daemon=True).start()
+                    return self.capture(capture, env)
+        commit.saving = bool(capture)
         if fmt == 'antigravity':
             result = {'injectSteps': [{'systemMessage': {'systemMessage': text}}]} if text else {}
         elif text:
@@ -277,13 +279,18 @@ class WatchSocket:
 
     def send_raw_reply(self, output, stream, reader):
         reply = output[0] if output is not None else b''
-        stream.write((f'0 {len(reply)}\n'.encode() if output is not None else b'1 0\n') + reply)
+        saving = output is not None and getattr(output[1], 'saving', False)
+        code = 1 if output is None else 2 if saving else 0
+        stream.write(f'{code} {len(reply)}\n'.encode() + reply)
         stream.flush()
         if output is not None and reader.read(1) == b'\x06' and output[1] is not None:
-            output[1]()
+            saved = output[1]()
+            if saving and saved is not False:
+                stream.write(b'\x06')
+                stream.flush()
 
     def capture(self, event, env=None):
-        from . import event_log, push
+        from . import event_log, ledger, push
         text = event.get('prompt', '')
         metadata = dict(event)
         metadata.setdefault('role', 'user')
@@ -296,10 +303,12 @@ class WatchSocket:
         if event_log.classify_turn(text, source=provider, metadata=metadata) != event_log.ProvenanceTier.T0_OWNER:
             return
         try:
-            push.record(self.root, text, source=event.get('session_id') or event.get('conversationId') or 'watch',
-                        previous=push._previous_assistant(event.get('transcript_path')), project=lambda: push.project_of(self.root, event, env=env))
-        except (OSError, ValueError):
-            return
+            with ledger.lock_by(time.monotonic() + WATCHER_SECONDS):
+                push.record(self.root, text, source=event.get('session_id') or event.get('conversationId') or 'watch',
+                            previous=push._previous_assistant(event.get('transcript_path')),
+                            project=lambda: push.project_of(self.root, event, env=env))
+        except (OSError, ValueError, push.Late):
+            return False
 
     def start(self):
         import importlib
@@ -355,10 +364,10 @@ class WatchSocket:
                         return
                     capture = request.pop('capture', None)
                     packet = owner.route(request)
+                    if isinstance(capture, dict) and owner.capture(capture) is False:
+                        packet = UNCONFIRMED + '\n' + packet
                     self.wfile.write(json.dumps(dict(packet=packet)).encode() + b'\n')
                     self.wfile.flush()
-                    if isinstance(capture, dict):
-                        threading.Thread(target=owner.capture, args=(capture,), daemon=True).start()
                 except (OSError, ValueError, TypeError, KeyError):
                     return
 

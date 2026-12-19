@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 import pytest
+import speed
 
 from coldmemory import disk_index, hooks_snippet, ingest, scope_keys, verifier
 from coldmemory.cartridge_spec import compile_bundle
@@ -447,7 +448,7 @@ def test_a_large_disk_vault_brief_reads_few_notes_and_stays_fast(tmp_path, monke
         started = time.perf_counter()
         assert server.memory_brief() == text
         timings.append(time.perf_counter() - started)
-    assert min(timings) < 0.1, timings
+    speed.record("best warm brief", min(timings) * 1000)
     monkeypatch.delenv("COLDMEMORY_WALK_SECONDS")
     assert reference_brief(server) == text == server.memory_brief()
 

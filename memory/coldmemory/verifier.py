@@ -16,9 +16,12 @@ import time
 import unicodedata
 from bisect import bisect_left
 from collections import Counter, defaultdict
-from functools import lru_cache
+from contextvars import ContextVar
+from functools import lru_cache, wraps
 from itertools import chain
+from types import SimpleNamespace
 
+from . import limits
 from .cartridge_spec import freshness
 from .disk_index import (
     STREAM_THRESHOLD,
@@ -54,7 +57,6 @@ STOP = frozenset("""a about an and are as at be been by can could current curren
 how i if in into is it its me my now of on or our s should so still t tell than that the their them there these they
 this to up us use was we were what when where which who why will with would you your""".split())
 MIN_COVERAGE = 0.5
-EXACT_SECONDS = 0.5
 HITS = 3
 BRIEF_NOTES = 8
 GRADED_POOL = 20
@@ -208,7 +210,8 @@ def keep_named(query, texts, seen=()):
     Orchard or Laurel Hill Freight beside Laurel Hill Orchard, but not Lumen inlet beside Lumen outlet. A query naming
     members, in any case, keeps only texts naming them; one naming none, such as Linden alone or a Linden Metals no
     text mentions, drops every text naming the family. Seen texts, such as notes a newer one replaced, count as
-    evidence only and are never dropped."""
+    evidence only and are never dropped. For an explicit two-word name with an exact hit, distinguish a prefix
+    from a longer name even when the first word stands alone in a heading."""
     said = [word.lower() for word in _WORD.findall(query)]
     strangers = [name.lower().split() for name in names_in(query)]
     notes, ends, after = [], set(), {}
@@ -227,6 +230,15 @@ def keep_named(query, texts, seen=()):
         notes.append((follows, named))
     notes = notes[:len(texts)]
     keep = [True] * len(texts)
+    explicit = {tuple(name) for name in strangers if len(name) == 2}
+    for head, tail in explicit:
+        if not any((head, tail) in named for _, named in notes):
+            continue
+        for number, (follows, named) in enumerate(notes):
+            if len(follows.get(head, ())) == 1:
+                other = next(iter(follows[head]))
+                if (head, other) in named - explicit and (other.startswith(tail) or tail.startswith(other)):
+                    keep[number] = False
     for head in {word for word in said if terms(word) and not word.isdigit()}:
         if head in ends:
             continue
@@ -326,6 +338,25 @@ def upstream_changed(value, older, newest, owners=()):
     if older:
         return bool(now - said(older))
     return moved
+
+
+_answer = ContextVar("answer", default=None)
+
+
+def answer_time(fn):
+    """One safety deadline and one notice for the whole answer, including ranking across scopes."""
+    @wraps(fn)
+    def run(*args, **kwargs):
+        if _answer.get() is not None:
+            return fn(*args, **kwargs)
+        call = SimpleNamespace(end=time.monotonic() + limits.SAFETY_SECONDS, late=False)
+        token = _answer.set(call)
+        try:
+            text = fn(*args, **kwargs)
+            return limits.noted(text) if call.late else text
+        finally:
+            _answer.reset(token)
+    return run
 
 
 class Changing(RuntimeError):
@@ -1617,6 +1648,8 @@ class Engine:
         if self.memo is None or self.memo[0] != memo_key:
             self.memo = memo_key, self._search(query, limit, per_note=per_note, reference_date=reference_date)
         hits, stale = self.memo[1]
+        if (call := _answer.get()) and call.late:
+            self.memo = None
         return list(hits), list(stale)
 
     def _lexical_candidates(self, present, weights, pool, per_note, temporal_hint):
@@ -1919,10 +1952,13 @@ class Engine:
 
         if any(line_with(hit.key) is not None for hit in hits):
             return hits
-        found, deadline = [], time.monotonic() + EXACT_SECONDS
+        found, call = [], _answer.get()
         top = max((hit.score for hit in hits), default=0.0)
         for key in list(notes):
-            if len(found) >= limit or time.monotonic() > deadline:
+            if len(found) >= limit:
+                break
+            if call and time.monotonic() >= call.end:
+                call.late = True
                 break
             note = notes[key]
             if note.stale or not note.sections or not self.corpus.has(key):
@@ -2592,6 +2628,7 @@ class Engine:
 
         return sorted(hits, key=look_alike)[:limit], stale
 
+    @answer_time
     def ask(self, query, max_words=180, *, top_k=None, reference_date=None):
         return self._stable(lambda: self._brief(query, max_words, top_k=top_k, reference_date=reference_date))
 
@@ -2754,6 +2791,7 @@ class Engine:
                 return quote
         return ""
 
+    @answer_time
     def locate(self, topic, top_k=5, *, per_note=_AUTO_PER_NOTE, reference_date=None):
         def build():
             wanted = top_k

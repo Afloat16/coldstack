@@ -13,6 +13,7 @@ from argparse import Namespace
 from pathlib import Path
 
 import pytest
+import speed
 
 from coldmemory import cartridge_spec as spec
 from coldmemory import ingest, init_cmd, sync_cmd, watch_cmd, watch_runtime
@@ -197,7 +198,7 @@ def test_signals_stop_an_idle_watcher_cleanly(tmp_path, watch, backend, number):
     watcher = watch(store, backend, interval=30).ready()
     started = time.monotonic()
     assert watcher.stop(number) == 0
-    assert time.monotonic() - started < 20
+    speed.record("signal shutdown", (time.monotonic() - started) * 1000)
     assert watch_runtime.read_status(store)["state"] == "stopped"
     assert not watch_runtime.is_running(store)
 

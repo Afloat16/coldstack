@@ -4,46 +4,55 @@ Zero-clone static GGUF security scanner and Ed25519-signed `.cold` v2 LoRA cartr
 
 ## Quickstart: try a cartridge in one command
 
+For a first check without a model or GPU, [scan a public model header](#try-without-cloning-uvx-cpu-only). The command below runs inference and needs uv (`uvx`), Git, [llama-server](#install) and space for a 5.7 GB base model plus the adapter.
+
 ```sh
 # Pulls the pinned, SHA-256 checked and scanned cartridge, serves it locally, and opens the web UI on it
 uvx --from "git+https://github.com/coldstack-dev/coldstack#subdirectory=loader" \
-  cold-cartridge try email-newsletter
+  cold-cartridge try anti-slop
 ```
 
 The first run asks before it downloads the base model `Qwen3.5-9B-Q4_K_M.gguf` (~5.7 GB) to `~/.cache/coldstack/models`, checks its SHA-256, and reuses it afterwards. Pass `--yes` to skip the question, `--base-model` to use a copy you already have, or `--backend-url` for a running llama-server. It needs `llama-server` from llama.cpp on your PATH and prints the install command for your system when it is missing.
 
-Short names: `coldvoice-rewrite`, `email-newsletter`, `social-captions`, `anti-slop`, `ui-editorial`, `invoice-extract`, `json-repair`. Any Hugging Face `org/repo` or local `.cold`, `.cold.tar.gz` or `.gguf` path works too. Use `--no-open` on headless machines.
+Public short names for `try` include `anti-slop`, `invoice-extract` and `json-repair`. You can also supply a Hugging Face `org/repo` or local `.cold`, `.cold.tar.gz` or `.gguf` path. Use `--no-open` on headless machines.
 
-`cold-cartridge try coldvoice-rewrite` rewrites in two passes on one click. The base model first lists the facts in your text.
-The cartridge then writes fresh prose from that list alone, so your original draft never reaches it.
-Fact-Lock checks that every exact number survived and runs one repair pass if any went missing.
-The web UI shows the result, for example `2-pass beat rewrite · facts 4/4`; pass `--no-pipeline` to turn it off.
-A local detector then scores the rewrite; only a flagged result gets one second take, and the lower-scoring one is kept.
-It uses the ColdVoice Check Browser v2 ONNX model when `onnxruntime` and `tokenizers` are installed and the model is in your Hugging Face cache (or `COLDSTACK_DETECTOR_DIR`), and a built-in heuristic otherwise.
-Send `stream: true` to get live step updates (`coldstack_stage`) and the text as OpenAI-style SSE chunks; the web UI does this for you.
-
-## Try Now with Zero Clone (`uvx`, pure CPU, 0 GB downloaded)
-
-Audit any public Hugging Face GGUF / model repository (sidecars + bounded 16 MiB HTTP `Range` header inspection, no model weights downloaded, no GPU) or cryptographically verify a signed `coldcartridge-eval/v1` receipt without cloning a repository:
+For ColdVoice, [install the CLI](#install), pull the signed catalog version and pass its local path to `try`. The first command checks the bundle without starting a model.
 
 ```sh
-# 1. Audit a public Hugging Face GGUF repo in seconds (0 GB weights downloaded)
+cold-cartridge pull coldvoice-rewrite-v3-9b
+cold-cartridge try "${XDG_DATA_HOME:-$HOME/.local/share}/coldstack/cartridges/coldvoice-rewrite-v3-9b/coldvoice-rewrite-v3-9b.cold"
+```
+
+ColdVoice rewrites in two passes on one click. The base model first lists the facts in your text.
+The cartridge then writes fresh prose from that list alone, so your original draft never reaches it.
+Fact-Lock checks for missing numbers and can run a repair pass. Review the facts before using a rewrite.
+The web UI shows the result, for example `2-pass beat rewrite · facts 4/4`; pass `--no-pipeline` to turn it off.
+A local detector then scores the rewrite; only a flagged result gets one second take, and the lower-scoring one is kept.
+It uses the ColdVoice Check Browser v2 ONNX model when its optional packages are installed (`python -m pip install onnxruntime numpy "tokenizers<1"`) and the model is in your Hugging Face cache (or `COLDSTACK_DETECTOR_DIR`), and a built-in heuristic otherwise.
+Send `stream: true` to get live step updates (`coldstack_stage`) and the text as OpenAI-style SSE chunks; the web UI does this for you.
+
+## Try without cloning (uvx, CPU only)
+
+With uv and Git, scan a public Hugging Face repository or verify a signed `coldcartridge-eval/v1` receipt. Remote scans download sidecars and use HTTP range requests to inspect up to 16 MiB per GGUF header. Pulling a cartridge downloads its files.
+
+```sh
+# 1. Inspect a public Hugging Face GGUF repository
 uvx --from "git+https://github.com/coldstack-dev/coldstack#subdirectory=loader" \
   cold-cartridge scan --hf Qwen/Qwen3-0.6B-GGUF
 
-# 2. Discover and pull a verified demo cartridge in 1 command (auto SHA-256 + CLEAN scan + Ed25519 verify)
+# 2. List the catalog, then download a verified demo cartridge (~59 MB)
 uvx --from "git+https://github.com/coldstack-dev/coldstack#subdirectory=loader" \
   cold-cartridge list --remote
 uvx --from "git+https://github.com/coldstack-dev/coldstack#subdirectory=loader" \
   cold-cartridge pull anti-slop-editor-v2-9b
 
-# 3. Verify a signed coldvoice-receipt/v1 receipt offline (zero network access during verification)
+# 3. Download a signed receipt. The verifier itself runs offline, but uvx may need the network.
 curl -fsSLO https://raw.githubusercontent.com/coldstack-dev/coldstack/main/loader/tests/fixtures/chesterton_receipt.v1.json
 uvx --from "git+https://github.com/coldstack-dev/coldstack#subdirectory=loader" \
   cold-cartridge verify-receipt chesterton_receipt.v1.json
 ```
 
-- **Live Hugging Face audit proof:** **55 top Hugging Face repos (`77.4M` downloads, `75/75` GGUF headers + `203` sidecars) audited in `79.5s` with `0 GB` downloaded** via pure HTTP `Range` header inspection (published 2026-12-06).
+- **Receipt scope.** The Chesterton example checks a self-attested signature. It reports zero artifact files verified. A passing signature alone cannot establish the accuracy of the evaluation.
 - **Public demo catalog:** [`loader/catalog.json`](catalog.json) pins the 4 public signed `.cold` demo cartridges (`coldvoice-rewrite-v3-9b`, `anti-slop-editor-v2-9b`, `invoice-extract-v2-9b`, `json-repair-v1-9b`) and 2 public ColdVoice Check detectors (`coldvoice-check-large-v1.1`, `coldvoice-check-browser-v2`) hosted on [Hugging Face](https://huggingface.co/Coldstack).
 
 ### What `cold-cartridge` checks and runs
@@ -60,14 +69,36 @@ uvx --from "git+https://github.com/coldstack-dev/coldstack#subdirectory=loader" 
 
 It works on macOS, Linux and Windows with Python 3.10+ and one runtime dependency, `cryptography` (`cold-cartridge scan` uses pure Python stdlib). It contains no training code.
 
+## Install
+
+Run once with uv and Git. A `uvx` run does not add `cold-cartridge` to your PATH.
+
+```sh
+uvx --from "git+https://github.com/coldstack-dev/coldstack#subdirectory=loader" cold-cartridge --help
+```
+
+Or install locally from this `loader/` folder. Run `pip` inside a virtual environment, because the system Python
+on Debian, Ubuntu and Fedora refuses a plain `pip install` (PEP 668):
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate    # Windows: .venv\Scripts\activate
+python -m pip install .
+cold-cartridge --help
+```
+
+`pipx install .` also works and needs no virtual environment of your own.
+
+Local inference needs llama.cpp. Use `llama-server` for `cold-serve` and `cold-cartridge try`, or `llama-cli` for `cold-run` and `cold-try`. Install llama.cpp from a [release](https://github.com/ggml-org/llama.cpp/releases), with `brew install llama.cpp`, or build it yourself, then put the binaries on your `PATH` or pass `--llama-server PATH` or `--llama-cli PATH` as appropriate.
+
 ### Audit your local model caches (`scan --local`)
 
-Scan models already installed on this machine with zero external dependencies (Python stdlib only) and zero network access:
+After installing the CLI, scan models already installed on this machine with zero external dependencies (Python stdlib only) and zero network access:
 
 ```sh
 cold-cartridge scan --local                    # human table, nonzero exit on findings
 cold-cartridge scan --local --json             # machine-readable JSON report
-cold-cartridge scan --local ./Modelfile        # also inspect loose Modelfiles by path
+cold-cartridge scan --local ./Modelfile        # optional, if you have this file
 ```
 
 It checks:
@@ -78,45 +109,30 @@ It checks:
 
 GGUF headers are read by streaming without loading multi-GB weights into RAM or hashing full files. Findings report the file path and reason for poisoned Jinja or Go chat templates (hidden instructions, tool-call hijacks, exfiltration URLs, invisible/bidi/tag Unicode, covert trigger conditionals, drift from known-good family templates) and GGUF anomalies (header/tensor-count mismatches, overlapping or past-EOF tensors, size/shape mismatches, suspicious extra KV keys, sibling `chat_template` mismatches).
 
-## Install
-
-Run without installing using `uvx`:
-
-```sh
-uvx --from "git+https://github.com/coldstack-dev/coldstack#subdirectory=loader" cold-cartridge --help
-```
-
-Or install locally from this `loader/` folder. Run `pip` inside a virtual environment, because the system Python
-on Debian, Ubuntu and Fedora refuses a plain `pip install` (PEP 668):
-
-```sh
-python -m venv .venv
-. .venv/bin/activate    # Windows: .venv\Scripts\activate
-python -m pip install .
-cold-cartridge --help
-```
-
-`pipx install .` also works and needs no virtual environment of your own.
-
-To execute cartridges (`cold-run` / `cold-serve`), you also need llama.cpp's `llama-server` (and `llama-cli` for `cold-run`). Install it from a [release](https://github.com/ggml-org/llama.cpp/releases), with `brew install llama.cpp`, or build it yourself, then put it on your `PATH` or pass `--llama-server PATH`.
-
 ## Run a cartridge
 
-The commands below use illustrative cartridge names. Obtain signed public demo cartridges from [`catalog.json`](catalog.json) (or via `cold-cartridge pull <id>`) and their matching base model and creator trust line separately.
+From `loader/` with the CLI installed, pull two signed examples from [the catalog](catalog.json). They use the included `trusted-keys.txt`.
+
+```sh
+cold-cartridge pull anti-slop-editor-v2-9b coldvoice-rewrite-v3-9b
+cold-verify anti-slop-editor-v2-9b coldvoice-rewrite-v3-9b --trust trusted-keys.txt
+```
+
+Expect `PASS (base not checked; pass --base)` for each. To check the base and run inference, follow these steps.
 
 1. Download the base model the cartridge pins. For the Qwen3.5-9B cartridges that is
-   `Qwen3.5-9B-Q4_K_M.gguf` from [unsloth/Qwen3.5-9B-GGUF](https://huggingface.co/unsloth/Qwen3.5-9B-GGUF).
-2. Save the creator's trust line (`<creator> <public key hex>`) to a file, for example `trusted-keys.txt`.
+   `Qwen3.5-9B-Q4_K_M.gguf` from [unsloth/Qwen3.5-9B-GGUF](https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/3885219b6810b007914f3a7950a8d1b469d598a5/Qwen3.5-9B-Q4_K_M.gguf). Put it in the working directory.
+2. For other creators only, save the creator's trust line (`<creator> <public key hex>`) to a file, and pass that file to `--trust` instead.
 3. Verify. This checks the signature, every SHA-256, the base file and the adapter's tensor shapes:
 
    ```sh
-   cold-verify landing-page-copy.cold --trust trusted-keys.txt --base Qwen3.5-9B-Q4_K_M.gguf
+   cold-verify anti-slop-editor-v2-9b --trust trusted-keys.txt --base Qwen3.5-9B-Q4_K_M.gguf
    ```
 
 4. Serve one or more cartridges:
 
    ```sh
-   cold-serve landing-page-copy.cold x-post.cold \
+   cold-serve anti-slop-editor-v2-9b coldvoice-rewrite-v3-9b \
      --base Qwen3.5-9B-Q4_K_M.gguf --trust trusted-keys.txt -- -c 8192
    ```
 
@@ -129,12 +145,12 @@ The commands below use illustrative cartridge names. Obtain signed public demo c
    launch, while `cold-run` has no post-launch adapter inventory check.
    It listens on `http://127.0.0.1:8740/v1`. `GET /v1/models` lists `cold/<id>` for each cartridge.
 
-5. Point any OpenAI-compatible client at it, such as T3 Code, Cursor, Continue or the `openai` SDK:
-   base URL `http://127.0.0.1:8740/v1`, any API key, model `cold/landing-page-copy`.
+5. In another terminal, point any OpenAI-compatible client at it, such as T3 Code, Cursor, Continue or the `openai` SDK:
+   base URL `http://127.0.0.1:8740/v1`, any API key, model `cold/anti-slop-editor-v2-9b`.
 
    ```sh
    curl http://127.0.0.1:8740/v1/chat/completions -H 'Content-Type: application/json' \
-     -d '{"model": "cold/landing-page-copy", "messages": [{"role": "user", "content": "Write a landing-page headline for a local-first notes app."}]}'
+     -d '{"model": "cold/anti-slop-editor-v2-9b", "messages": [{"role": "user", "content": "Write a landing-page headline for a local-first notes app."}]}'
    ```
 
 6. Or open `http://127.0.0.1:8740/` in your browser. Pick a cartridge, paste text, press Run, and see before and
@@ -146,7 +162,7 @@ Every adapter loads once, unapplied. Each request carries its own adapter scales
 
 ### Hot-swap adapters per request
 
-One base model stays loaded and each request picks its adapter. Load a whole folder of cartridges with
+One base model stays loaded and each request picks its adapter. If you have a folder containing `.cold` directories directly, load them with
 `--cartridge-dir` (repeatable, and it combines with bundle paths):
 
 ```sh
@@ -164,7 +180,7 @@ Use `base` or `none` for the base model with no adapter.
 
 ```sh
 curl http://127.0.0.1:8740/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"model": "any", "cartridge": "x-post", "messages": [{"role": "user", "content": "Announce our beta."}]}'
+  -d '{"model": "any", "cartridge": "coldvoice-rewrite-v3-9b", "messages": [{"role": "user", "content": "Announce our beta."}]}'
 curl http://127.0.0.1:8740/v1/chat/completions -H 'Content-Type: application/json' -H 'X-Cold-Cartridge: none' \
   -d '{"model": "any", "messages": [{"role": "user", "content": "Announce our beta."}]}'
 ```
@@ -207,7 +223,7 @@ placeholders, or rendered prompts over 131,072 characters are rejected.
   cartridge's signed `prompt_profile` system prompt for that stage only.
 
 ```json
-{"model": "cold/anti-slop-editor-v2-9b>>chesterton-r16-9b",
+{"model": "cold/anti-slop-editor-v2-9b>>coldvoice-rewrite-v3-9b",
  "cold_stage_bridge": "voice_beats",
  "cold_stage_user_templates": [null, "Write this as a short post:\n{prev}"],
  "messages": [{"role": "user", "content": "..."}]}
@@ -220,9 +236,9 @@ The response's `cold_pipeline_stages` records the `bridge` used for each stage. 
 
 Other ways to run:
 
-- `cold-run landing-page-copy.cold --base BASE.gguf --trust trusted-keys.txt -- -p "Write a landing-page headline for a local-first notes app." -n 256`
+- `cold-run anti-slop-editor-v2-9b --base Qwen3.5-9B-Q4_K_M.gguf --trust trusted-keys.txt -- -p "Write a landing-page headline for a local-first notes app." -n 256`
   verifies the bundle, then runs `llama-cli` with it.
-- `cold-try landing-page-copy.cold --base BASE.gguf --trust trusted-keys.txt --brief "Write a landing-page headline."`
+- `cold-try anti-slop-editor-v2-9b --base Qwen3.5-9B-Q4_K_M.gguf --trust trusted-keys.txt --brief "Write a landing-page headline."`
   verifies the bundle, then prints the stock model's completion and the cartridge's side by side.
 - `--backend-url http://127.0.0.1:8080` uses a `llama-server` you already started with
   `--lora-init-without-apply` and the same `--lora` files, in the same order. The kit checks its adapter list
@@ -230,6 +246,8 @@ Other ways to run:
 - `--dry-run` on `cold-run` and `cold-serve` verifies everything and prints the exact command without starting anything.
 
 ## Make a cartridge
+
+Supply your own adapter, matching base, `llama-server`, `LICENSE.txt` and `NOTICE.txt`. Save the example card below as `card.json` before packing.
 
 ```sh
 mkdir -p ~/.cold-keys

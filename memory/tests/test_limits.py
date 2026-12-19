@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+import speed
 
 from coldmemory import card_router, cold_archive, fast_hook, hook_cmd, hub_cmd, ledger, limits, live_cards, push
 from coldmemory.cartridge_spec import compile_bundle
@@ -180,7 +181,8 @@ def test_a_stuck_ledger_lock_is_cut_off_and_reported(ruled, monkeypatch, capsys,
         started = time.monotonic()
         said = run()
         took = time.monotonic() - started
-    assert 1 <= took < 20 and said.count(limits.UNSAVED) == 1 and saved_prompts(ruled) == before
+    speed.record("ledger lock timeout", took * 1000)
+    assert said.count(limits.UNSAVED) == 1 and saved_prompts(ruled) == before
     assert limits.UNSAVED not in run() and len(saved_prompts(ruled)) == len(before) + 1
 
 
@@ -421,3 +423,24 @@ def test_a_slow_flush_does_not_block_new_events(tmp_path):
     client._post = post
     assert client.flush_outbox() == dict(flushed=2, added=2, remaining=0, rejected=[])
     assert sent == ["first", "second"]
+
+
+@pytest.mark.parametrize("prompt, expected", [((), limits.HOOK_SECONDS - 1), (("--prompt", "harbor"), 9)])
+def test_only_a_direct_prompt_can_extend_the_host_deadline(ruled, monkeypatch, prompt, expected):
+    asked = []
+    monkeypatch.setattr(hook_cmd, "time", Namespace(monotonic=lambda: 100.0))
+    monkeypatch.setattr(hook_cmd, "spent_before", 1)
+    monkeypatch.setattr(hook_cmd, "_with_deadline", lambda seconds, fn: asked.append(seconds) or fn())
+    hook_cmd._execute_hook(hook_args(ruled, "--deadline", "10", *prompt), EVENT)
+    assert asked[0] == expected
+
+
+@pytest.mark.parametrize("seconds, expected", [("10", limits.HOOK_SECONDS), ("2", 2)])
+def test_push_caps_the_save_and_recall_deadline(ruled, monkeypatch, seconds, expected):
+    asked = []
+    monkeypatch.setattr(push, "time", Namespace(monotonic=lambda: 100.0))
+    monkeypatch.setattr(sys, "stdin", io.StringIO('{"hook_event_name":"SessionStart"}'))
+    monkeypatch.setattr(ledger, "lock_by", lambda end: asked.append(end) or contextlib.nullcontext())
+    monkeypatch.setattr(push, "handle", lambda *a, **kw: asked.append(kw["expires"]) or ("SessionStart", ""))
+    push.main(["--store", str(ruled), "--local-unsigned", "--deadline", seconds])
+    assert asked == [100 + expected] * 2

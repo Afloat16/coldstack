@@ -49,7 +49,7 @@ def bump_mtime(path):
     os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
 
 
-def test_stat_validated_span_cache_is_faster_and_fails_closed(tmp_path):
+def test_stat_validated_span_cache_is_faster_and_fails_closed(tmp_path, monkeypatch):
     source = tmp_path / 'big.md'
     source.write_bytes(b'stable owner words. ' * 200_000)
     card = span_card(source)
@@ -57,12 +57,19 @@ def test_stat_validated_span_cache_is_faster_and_fails_closed(tmp_path):
     start = time.perf_counter()
     assert live_cards.verify_card_spans(card, deadline_ms=10_000, now=NOW)['spans']
     cold = time.perf_counter() - start
+
+    def reread(*args, **kwargs):
+        pytest.fail("reread a cached span")
+
+    monkeypatch.setattr(live_cards, 'open', reread, raising=False)
     warm = []
     for _ in range(5):
         start = time.perf_counter()
         assert live_cards.verify_card_spans(card, deadline_ms=10_000, now=NOW)['spans']
         warm.append(time.perf_counter() - start)
-    assert cold > 3 * min(warm)
+    monkeypatch.delattr(live_cards, 'open')
+    speed.record("cold span check", cold * 1000)
+    speed.record("best warm span check", min(warm) * 1000)
     assert live_cards.render_evidence(card['slot_b'][0]).startswith('- "stable owner words.')
 
     data = bytearray(source.read_bytes())

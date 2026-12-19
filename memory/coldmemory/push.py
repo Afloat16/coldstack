@@ -836,7 +836,8 @@ def main(argv=None):
     parser.add_argument("--scope", default="private", help="the ledger and archive scope (not public)")
     parser.add_argument("--trust-key", action="append", default=[], metavar="SCOPE=PUBKEY")
     parser.add_argument("--local-unsigned", action="store_true")
-    parser.add_argument("--deadline", type=float, default=DEADLINE, help="seconds before the hook gives up")
+    parser.add_argument("--deadline", type=float, default=DEADLINE,
+                        help=f"seconds before the hook gives up (maximum: {HOOK_SECONDS})")
     args = parser.parse_args(argv)
     owner = args.local_unsigned and args.scope == "private"
     if not owner and args.scope not in os.environ.get("COLD_ALLOWED_SCOPES", "public").split(","):
@@ -844,14 +845,15 @@ def main(argv=None):
     signal.signal(signal.SIGALRM, _late)
 
     archive = partial(open_archive, args.store, args.scope, args.trust_key, args.local_unsigned)
-    expires = time.monotonic() + args.deadline
+    begun = time.monotonic()
+    expires = begun + min(HOOK_SECONDS, args.deadline)
     late = UNSAVED
 
     try:
         folder = ledger.book(args.store, args.scope)
         event = json.loads(sys.stdin.read() or "{}")
         session = str(event.get("session_id") or event.get("sessionId") or "default")
-        with ledger.lock_by(max(expires, time.monotonic() + 1.0)):
+        with ledger.lock_by(max(expires, begun + 1.0)):
             if _event_name(event) == "UserPromptSubmit":
                 record(folder, event.get("prompt") or "", source=session,
                        previous=_previous_assistant(event.get("transcript_path")), project=lambda: project_of(folder, event))

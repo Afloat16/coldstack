@@ -6,6 +6,17 @@ import sys
 import time
 
 WATCHER_SECONDS = 2.0
+UNCONFIRMED = "ColdMemory could not confirm the prompt was saved. Check the ledger before retrying."
+
+
+def _warn(output, argv):
+    import json
+    reply = json.loads(output or b'{}')
+    if 'injectSteps' in reply or 'antigravity' in argv or '--format=antigravity' in argv:
+        reply.setdefault('injectSteps', []).append({'systemMessage': {'systemMessage': UNCONFIRMED}})
+    else:
+        reply['systemMessage'] = UNCONFIRMED
+    return json.dumps(reply).encode() + b'\n'
 
 
 def main():
@@ -46,10 +57,19 @@ def main():
                 if separator:
                     code, size = header.split()
                     size = int(size)
-                    if code != b'0' or not 0 <= size <= 1048576:
+                    if code not in (b'0', b'2') or not 0 <= size <= 1048576:
                         break
                     if len(output) == size:
                         client.sendall(b'\x06')
+                        if code == b'2':
+                            # Once acknowledged, replaying locally could record the prompt twice.
+                            try:
+                                client.settimeout(max(.001, started + wait - time.monotonic()))
+                                saved = client.recv(1) == b'\x06'
+                            except OSError:
+                                saved = False
+                            if not saved:
+                                output = _warn(output, argv)
                         sys.stdout.buffer.write(output)
                         return 0
         finally:

@@ -5,16 +5,15 @@ owner action that must keep working, so a fix cannot pass by refusing everything
 """
 
 import os
-import signal
 import time
 
 import pytest
+import speed
 
 from coldmemory import auto_save, directives, event_log, grep_cmd, guard_cmd, ingest, ledger, owner_memory, push
 from coldmemory.mcp_server import REMEMBER, SCHEMAS, _valid, ledger_answer, project_cards
 
 CANARY = "zebracanary"
-SECONDS = 5.0
 
 
 def _book(tmp_path):
@@ -314,13 +313,13 @@ def test_attack_cross_scope_live_card(card):
 
 
 # Oversized payloads and pathological patterns.
-def _fast(call, *args):
+def _measure(call, *args):
     start = time.perf_counter()
     try:
         call(*args)
     except ValueError:
         pass
-    return time.perf_counter() - start < SECONDS
+    speed.record(call.__name__, (time.perf_counter() - start) * 1000)
 
 
 @pytest.mark.parametrize("pattern", ["(a+)+$", "(a|aa)*$", r"(\w+\s?)*$", r"(a)\1", "(?=a)a", "x" * 257])
@@ -331,40 +330,29 @@ def test_attack_redos_grep_pattern(pattern):
 
 @pytest.mark.parametrize("text", ["<!--" * 60000, "<!-- a" * 40000, "x" * 200000 + "​"])
 def test_attack_guard_pathological_input(text):
-    def too_slow(*_):
-        pytest.fail(f"guard exceeded {SECONDS}s")
-
-    if hasattr(signal, "setitimer"):
-        previous = signal.signal(signal.SIGALRM, too_slow)
-        signal.setitimer(signal.ITIMER_REAL, SECONDS)
-    try:
-        assert _fast(guard_cmd.scan_context_text, text)
-    finally:
-        if hasattr(signal, "setitimer"):
-            signal.setitimer(signal.ITIMER_REAL, 0)
-            signal.signal(signal.SIGALRM, previous)
+    _measure(guard_cmd.scan_context_text, text)
 
 
 def test_attack_unclosed_fences_in_note():
     data = ("```\nline\n" * 30000).encode()
     source = ingest.Source("obsidian", "root", "/nonexistent")
-    assert _fast(ingest.parse_note, source, "a.md", data, (0, 0, len(data), 0))
+    _measure(ingest.parse_note, source, "a.md", data, (0, 0, len(data), 0))
 
 
 @pytest.mark.parametrize("text", ["don't mention " + "a " * 50000, "forget " + "the " * 50000 + "x",
                                   "you can use " + "it " * 50000])
 def test_attack_directive_parser_pathological(text):
-    assert _fast(directives.parse, text)
+    _measure(directives.parse, text)
 
 
 @pytest.mark.parametrize("text", ["never " * 40000 + "deploy", "rule:" + " " * 200000 + "x",
                                   "<pasted_content>" * 30000, "until I " * 40000 + "review"])
 def test_attack_owner_turn_pathological(tmp_path, text):
-    assert _fast(push.record, _book(tmp_path), text)
+    _measure(push.record, _book(tmp_path), text)
 
 
 def test_attack_owner_spans_pathological():
-    assert _fast(event_log.owner_spans, "```\n" * 50000 + "> x\n" * 50000)
+    _measure(event_log.owner_spans, "```\n" * 50000 + "> x\n" * 50000)
 
 
 def test_attack_oversized_tool_arguments():

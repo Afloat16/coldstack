@@ -280,15 +280,21 @@ def check(path, weights=True):
     return sums
 
 
-def load(store, ident, revision=None, weights=False, *, trusted=None):
+def load(store, ident, revision=None, weights=False, *, trusted=None, scopes=None):
     home = _home(store, ident)
     revision = _hex(revision or _pointer(home)["active"])
     path = home / revision
-    sums = check(path, weights)
+    if scopes is None:
+        sums = check(path, weights)
+    else:
+        _check_private(path, directory=True)
+        _check_private(path / "memory.json")
     raw = (path / "memory.json").read_bytes()
     manifest = json.loads(raw)
     if not isinstance(manifest, dict):
         raise ValueError("invalid memory manifest")
+    if scopes is not None and manifest["scope"] not in scopes:
+        return None
     if trusted is not None:
         scope_keys.verify(manifest, trusted)
     if hashlib.sha256(raw).hexdigest() != revision or manifest["id"] != ident:
@@ -299,6 +305,8 @@ def load(store, ident, revision=None, weights=False, *, trusted=None):
         raise ValueError("unexpected manifest files")
     if trusted is not None and manifest["version"] != 2:
         raise ValueError("unsupported signed bundle version")
+    if scopes is not None:
+        sums = check(path, weights)
     if manifest["cartridge"]:
         cold = path / f"{ident}.cold"
         cartridge = (cold / "manifest.v2.json").read_bytes()
@@ -398,7 +406,9 @@ def list_bundles(store, scopes, *, trusted=None, cache=None):
             if stamp is not None and home.name in cache and cache[home.name][0] == stamp:
                 bundle = cache[home.name][1]
             else:
-                bundle = load(store, home.name, trusted=trusted)
+                bundle = load(store, home.name, trusted=trusted, scopes=scopes)
+                if bundle is None:
+                    continue
                 if cache is not None:
                     cache[home.name] = (stamp, bundle)
             if trusted is None and bundle.manifest["version"] == 2:

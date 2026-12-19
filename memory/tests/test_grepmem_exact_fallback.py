@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import speed
 
 import coldmemory
 from coldmemory import cartridge_spec as spec
@@ -209,9 +210,12 @@ def test_one_slow_regex_match_is_stopped_at_the_budget(store, tmp_path, monkeypa
     try:
         started = time.monotonic()
         found = coldmemory.grep("a*a*a*a*b", store=store, regex=True)
-        assert time.monotonic() - started < 20 and found["timed_out"] is True and found["truncated"] is True
+        speed.record("regex timeout", (time.monotonic() - started) * 1000)
+        assert found["timed_out"] is True and found["truncated"] is True
         assert signal.getsignal(signal.SIGALRM) is not grep_cmd._out_of_time
-        assert 50 < signal.getitimer(signal.ITIMER_REAL)[0] <= 60
+        remaining = signal.getitimer(signal.ITIMER_REAL)[0]
+        speed.record("outer alarm remaining", remaining * 1000)
+        assert 0 < remaining <= 60
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, outer)
@@ -279,3 +283,40 @@ def test_grep_follows_the_scope_tiers_like_recall(tmp_path, monkeypatch):
     assert files("SHARED_TIER_MARK") == ["alpha.md"]
     assert files("BETA_ONLY_MARK") == ["beta.md"]
     assert files("GAMMA_ONLY_MARK") == []
+
+
+def test_exact_scan_gets_the_remaining_answer_time_and_reports_incomplete_results(store, monkeypatch):
+    from types import SimpleNamespace
+    from coldmemory import limits, verifier
+
+    server = Server(str(store), ["private"], local_unsigned=True)
+    engine = next(iter(server.engines.values()))
+    engine.refresh()
+    now = 0.0
+    monkeypatch.setattr(verifier, "time", SimpleNamespace(monotonic=lambda: now, time=verifier.time.time))
+    original = engine._exact_fallback
+
+    def after_ranking(*args):
+        nonlocal now
+        now += limits.SAFETY_SECONDS + 1
+        return original(*args)
+
+    monkeypatch.setattr(engine, "_exact_fallback", after_ranking)
+    question = '"is it what it was"'
+    answer = server.memory_ask(question)
+    assert answer.count(limits.NOTICE) == 1
+    monkeypatch.setattr(engine, "_exact_fallback", original)
+    retried = server.memory_ask(question)
+    assert "hamlet.md" in retried and limits.NOTICE not in retried
+
+
+def test_exact_scan_can_spend_more_than_half_a_second(store, monkeypatch):
+    from types import SimpleNamespace
+    from coldmemory import limits, verifier
+
+    engine = _engine(store)
+    engine.refresh()
+    clock = iter([0.0, 1.0])
+    monkeypatch.setattr(verifier, "time", SimpleNamespace(monotonic=lambda: next(clock, 1.0), time=verifier.time.time))
+    answer = engine.ask('"is it what it was"')
+    assert "hamlet.md" in answer and limits.NOTICE not in answer

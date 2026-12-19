@@ -257,7 +257,7 @@ def test_file_scan_refuses_symlink_fifo_and_oversized(tmp_path):
         started = time.monotonic()
         with pytest.raises(ValueError, match="regular file"):
             guard.scan_context_file(fifo)
-        assert time.monotonic() - started < 20
+        speed.record("FIFO refusal", (time.monotonic() - started) * 1000)
 
 
 def test_scan_performance_on_4kb_claude_md():

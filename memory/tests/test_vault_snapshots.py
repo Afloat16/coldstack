@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 
 import pytest
+import speed
 
 from coldmemory import ledger, owner_memory
 from coldmemory import snapshot as snap
@@ -243,12 +244,19 @@ def test_create_captures_uncheckpointed_wal_rows(store, tmp_path):
 def test_create_proceeds_once_a_held_lock_is_released(store, tmp_path):
     fd = os.open(store / "_ledger/private/.lock", os.O_RDWR)
     fcntl.flock(fd, fcntl.LOCK_EX)
-    timer = threading.Timer(0.3, os.close, args=(fd,))
+    released = threading.Event()
+
+    def release():
+        released.set()
+        os.close(fd)
+
+    timer = threading.Timer(0.3, release)
     timer.start()
     started = time.monotonic()
     snap.create(store, tmp_path / "b.tar.gz")
+    assert released.is_set()
     timer.join()
-    assert time.monotonic() - started >= 0.25
+    speed.record("wait for release", (time.monotonic() - started) * 1000)
     snap.verify(tmp_path / "b.tar.gz")
 
 

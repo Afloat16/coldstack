@@ -3,6 +3,7 @@
 import argparse
 from io import StringIO
 import json
+import multiprocessing
 from pathlib import Path
 import plistlib
 import stat
@@ -652,15 +653,22 @@ def test_linux_enabled_runtime_xdg_mismatch_and_no_fd_leak(tmp_path):
     # Missing nested directories must not leak file descriptors.
     fd_dir = Path("/proc/self/fd")
     if fd_dir.is_dir():
-        before = len(list(fd_dir.iterdir()))
-        for _ in range(5):
-            assert watch_service._open_safe_dir_fd(
-                home / ".config" / "systemd" / "user",
-                stop_at=home,
-                create=False,
-            ) is None
-        after = len(list(fd_dir.iterdir()))
-        assert after == before
+        process = multiprocessing.get_context("spawn").Process(target=_check_missing_dir_fds, args=(home, fd_dir))
+        process.start()
+        process.join()
+        assert process.exitcode == 0
+
+
+def _check_missing_dir_fds(home, fd_dir):
+    before = len(list(fd_dir.iterdir()))
+    for _ in range(5):
+        assert watch_service._open_safe_dir_fd(
+            home / ".config" / "systemd" / "user",
+            stop_at=home,
+            create=False,
+        ) is None
+    after = len(list(fd_dir.iterdir()))
+    assert after == before
 
 
 def test_cli_main_dry_run_json_end_to_end(tmp_path, capsys):

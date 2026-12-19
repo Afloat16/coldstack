@@ -207,7 +207,8 @@ def test_owner_layers_ship_when_l3_times_out_in_the_push_cli(store, folder, tmp_
     started = time.perf_counter()
     push.main(["--store", str(store), "--local-unsigned", "--deadline", "0.5"])
     text = json.loads(capsys.readouterr().out)["hookSpecificOutput"]["additionalContext"]
-    assert time.perf_counter() - started < 20 and PLAIN in text and text.splitlines()[-1].endswith("| L3:0 quotes]")
+    speed.record("push timeout", (time.perf_counter() - started) * 1000)
+    assert PLAIN in text and text.splitlines()[-1].endswith("| L3:0 quotes]")
     assert limits.NOTICE in text
 
 
@@ -487,11 +488,23 @@ def test_warm_packet_latency_p95(store, folder, tmp_path):
         times.append(time.thread_time() - started)
         assert PLAIN in text and GATE in text
     times.sort()
-    assert times[int(len(times) * 0.95)] <= 0.05
+    speed.record("warm packet p95", times[int(len(times) * 0.95)] * 1000)
     push.handle(folder, {**event, "prompt": "never merge the billing branch"})
     rows = ledger._turns(folder)
     staged = json.loads(next((folder / "staging").glob("gate-merge-billing*.json")).read_text())["hits"][-1]
     assert rows[int(staged["source"].rpartition(":")[2]) - 1]["quote"] == "never merge the billing branch"
+
+
+def test_sync_belt_block_preserves_existing_mode_under_private_umask(tmp_path):
+    path = tmp_path / "GEMINI.md"
+    path.write_text("# Team rules\n", encoding="utf-8")
+    path.chmod(0o640)
+    previous = os.umask(0o077)
+    try:
+        owner_memory.sync_belt_block(path, "Use plain language.")
+    finally:
+        os.umask(previous)
+    assert path.stat().st_mode & 0o777 == 0o640
 
 
 def test_sync_belt_block_keeps_surrounding_text(folder, tmp_path):

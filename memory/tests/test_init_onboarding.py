@@ -85,7 +85,7 @@ def test_pyproject_metadata_and_fresh_user_install(tmp_path, offline_build_env):
     assert project["dependencies"] == []
     assert project["requires-python"] == ">=3.11"
     assert project["scripts"]["coldmemory"] == "coldmemory.__main__:main"
-    assert project["optional-dependencies"] == {"hybrid": ["numpy", "onnxruntime", "tokenizers"]}
+    assert project["optional-dependencies"] == {"hybrid": ["numpy", "onnxruntime", "tokenizers<1"]}
     assert project["urls"] == {
         "Homepage": "https://coldstack.dev",
         "Documentation": "https://coldstack.dev/proof",
