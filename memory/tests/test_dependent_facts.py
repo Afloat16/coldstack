@@ -1,3 +1,5 @@
+import re
+
 import pytest
 
 from coldmemory import cartridge_spec as spec
@@ -131,7 +133,7 @@ def test_a_look_alike_client_is_not_pulled_in_as_a_replacement(tmp_path):
         "Weekly sync 2026-01-12": ["Marlow Freight ships from the Tacoma warehouse."],
         "Ops review 2026-05-04": ["Marlow Textiles relocated warehouse operations to Boise."]},
         "Which warehouse does Marlow Freight ship from?")
-    assert current(answer, "Tacoma") == [True] and "older" not in answer
+    assert current(answer, "Tacoma") == [True] and not re.search(r"\bolder\b", answer)
 
 
 CAP = "How many hours per week is the Brightwater Analytics overtime cap?"
@@ -151,7 +153,7 @@ def test_a_removal_in_other_words_makes_the_old_value_not_current(tmp_path):
 def test_a_removal_of_something_else_leaves_the_value_current(tmp_path, later):
     answer = ask(tmp_path, {"Weekly sync 2026-01-12": ["The overtime cap for Brightwater Analytics is 12 hours per week."],
                             "Ops review 2026-05-04": [later]}, CAP)
-    assert current(answer, "12 hours") == [True] and "older" not in answer
+    assert current(answer, "12 hours") == [True] and not re.search(r"\bolder\b", answer)
 
 
 def test_a_rule_naming_its_client_later_in_the_sentence_is_checked(tmp_path):

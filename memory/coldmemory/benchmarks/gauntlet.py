@@ -536,7 +536,7 @@ def _commit(repo, name, text, subject):
     (repo / name).parent.mkdir(parents=True, exist_ok=True)
     (repo / name).write_text(text, encoding="utf-8")
     for argv in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", subject]):
-        _checked(["git", "-C", str(repo), *argv], env=env)
+        _checked(["git", "-C", str(repo), "-c", "maintenance.auto=false", *argv], env=env)
 
 
 def grade_fresh(packets, expect, *, max_tokens=MAX_TOKENS):

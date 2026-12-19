@@ -129,6 +129,21 @@ def test_a_damaged_bundle_names_the_rebuild_command_and_that_command_works(room,
     assert code == 0 and "deploy.md:3" in out, err
 
 
+def test_rebuilding_a_damaged_bundle_built_in_the_same_second_replaces_it(room):
+    frozen = room.path / "frozen-time"
+    frozen.mkdir()
+    (frozen / "sitecustomize.py").write_text("import time\ntime.time = lambda: 2000000000\n", encoding="utf-8")
+    env = {"PYTHONPATH": f"{frozen}:{ROOT}"}
+    code, out, err = room.run("init", room.notes, "--clients", "none", **env)
+    assert code == 0, out + err
+    for path in (room.store / "notes").glob("*/graph.json"):
+        path.write_text("garbage", encoding="utf-8")
+    code, out, err = room.run("init", room.notes, "--clients", "none", "--id", "notes", "--force", **env)
+    assert code == 0, out + err
+    code, out, err = room.run("ask", "deploys")
+    assert code == 0 and "deploy.md:3" in out, err
+
+
 def vault(room, name, files):
     root = room.path / name
     for rel, text in files.items():

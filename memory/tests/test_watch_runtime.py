@@ -131,10 +131,11 @@ def test_editor_style_atomic_replace_is_one_edit(tmp_path, watch, backend):
 def test_rapid_saves_become_one_update(tmp_path, watch, backend):
     vault, store = _vault(tmp_path)
     watcher = watch(store, backend).ready()
+    start = time.monotonic()
     for number in range(20):
         (vault / "note0.md").write_text(f"# Note 0\nsave {number}\n")
         (vault / f"burst{number % 4}.md").write_text(f"# Burst\n{number}\n")
-        time.sleep(0.03)
+        time.sleep(max(0.0, start + 0.03 * (number + 1) - time.monotonic()))
     assert _until(lambda: "burst3.md" in _graph(store))
     time.sleep(1)
     assert len(watcher.events()) == 1

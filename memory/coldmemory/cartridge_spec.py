@@ -427,9 +427,21 @@ def _publish(home, manifest, files, cold=None):
         _write(stage / "SHA256SUMS", "".join(f"{sha256_file(stage / n)}  {n}\n" for n in names).encode())
         check(stage)
         _sync(stage)
-        if not (home / revision).exists():
-            os.rename(stage, home / revision)
+        target = home / revision
+        if not os.path.lexists(target):
+            os.rename(stage, target)
             _sync(home)
+        else:
+            try:
+                check(target)
+            except (OSError, ValueError):
+                doomed = Path(tempfile.mkdtemp(prefix=".replace-", dir=home))
+                try:
+                    os.rename(target, doomed / "old")
+                    os.rename(stage, target)
+                    _sync(home)
+                finally:
+                    shutil.rmtree(doomed, ignore_errors=True)
     finally:
         shutil.rmtree(stage, ignore_errors=True)
     return revision

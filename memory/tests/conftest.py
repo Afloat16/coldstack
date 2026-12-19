@@ -66,6 +66,7 @@ test_warm_watcher_stays_fast_and_shows_topic_memory
 test_warm_watcher_whispers_from_client_context_and_stays_fast
 test_watch_socket_passes_the_archive_and_keeps_a_warm_reader
 """.split())
+PATIENT = dict(deadline_ms=1000.0, verify_cap_ms=1000.0)
 SLOWEST_FIRST = ("test_bench_v1.py", "test_stage2_s2_archive_and_obsidian.py", "test_init_onboarding.py", "test_memory_arena.py")
 
 
@@ -90,6 +91,19 @@ def _isolated_usage_log(monkeypatch, tmp_path_factory):
 def _isolated_active_store(monkeypatch, tmp_path_factory):
     monkeypatch.delenv("COLDMEMORY_STORE", raising=False)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path_factory.mktemp("xdg-config")))
+
+
+@pytest.fixture(autouse=True)
+def _patient_answers(request, monkeypatch):
+    """Untimed tests check what an answer says, so a busy machine must not empty it: raise the router's default limits.
+    Limits a test passes itself, and the product's defaults in the timed tests, stay as they are."""
+    if request.node.get_closest_marker("timed"):
+        return
+    from coldmemory import card_router
+    for route in (card_router.route_prompt, card_router.route_snapshot):
+        code, defaults = route.__code__, route.__defaults__
+        names = code.co_varnames[:code.co_argcount][-len(defaults):]
+        monkeypatch.setattr(route, "__defaults__", tuple(map(PATIENT.get, names, defaults)))
 
 
 @pytest.fixture

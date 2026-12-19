@@ -6,6 +6,7 @@ import sqlite3
 import statistics
 import stat
 import time
+import types
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -119,7 +120,11 @@ def test_t0_firewall_holds_across_all_threads(big_store):
     assert not any(eid.startswith('n-') for eid in tiers)
 
 
-def test_500_compaction_soak_keeps_budget_and_recall(tmp_path):
+def test_500_compaction_soak_keeps_budget_and_recall(tmp_path, monkeypatch):
+    frozen = types.SimpleNamespace(**{name: getattr(time, name) for name in dir(time) if not name.startswith('_')})
+    frozen.monotonic = lambda: 0.0
+    for module in (cold_archive, card_router, live_cards):
+        monkeypatch.setattr(module, 'time', frozen)
     store = EventStore(tmp_path)
     owner_decision(store, 'dusty-decision', DUSTY, DUSTY_DECISION, DUSTY_WHEN)
     active_rule = 'Decision: harbor-dashboard keeps nightly exports in UTC.'

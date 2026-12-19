@@ -206,7 +206,7 @@ def read_bytes(root, rel):
             raise Refused("symlinks are not followed") from None
         if error.errno in (errno.EACCES, errno.EPERM):
             raise Refused(DENIED) from None
-        if error.errno == errno.ENXIO:
+        if error.errno in (errno.ENXIO, errno.EOPNOTSUPP):
             raise Refused("not a regular file") from None
         raise
     with os.fdopen(handle, "rb") as stream:

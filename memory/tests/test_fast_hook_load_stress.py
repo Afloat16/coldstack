@@ -1,5 +1,6 @@
 import json
 import os
+import queue
 import socket
 import subprocess
 import sys
@@ -96,6 +97,26 @@ def test_slow_watcher_answer_is_awaited_not_repeated(tmp_path):
     finally:
         server.close()
     assert len(routed) == 1
+
+
+def test_server_waits_as_long_as_the_hook_client(tmp_path, monkeypatch):
+    _store(tmp_path)
+    server = WatchSocket(tmp_path)
+    server.start()
+    handler, timeouts = server.server.RequestHandlerClass, queue.Queue()
+    original = handler.finish
+
+    def finish(self):
+        timeouts.put(self.connection.gettimeout())
+        original(self)
+
+    monkeypatch.setattr(handler, 'finish', finish)
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.connect(str(socket_path(tmp_path)))
+        assert timeouts.get(timeout=30) >= .5
+    finally:
+        server.close()
 
 
 def test_stale_socket_falls_back_without_waiting(tmp_path):

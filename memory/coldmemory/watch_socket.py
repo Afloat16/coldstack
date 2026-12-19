@@ -325,7 +325,7 @@ class WatchSocket:
 
         class Handler(socketserver.StreamRequestHandler):
             def handle(self):
-                self.connection.settimeout(.1)
+                self.connection.settimeout(.5)
                 try:
                     first = self.rfile.readline(65537)
                     if first.startswith(b'CMHOOK2 '):

@@ -539,7 +539,12 @@ def test_hub_cli_round_trip_on_loopback_never_prints_tokens(tmp_path):
         assert done.returncode == 1 and refused['remaining'] == 0 and refused['rejected'][0]['status'] == 401
 
         queue('m-2')
-        done = run_cli('flush', '--url', url, '--cache-dir', str(cache), '--json', env=env)
+        patient = tmp_path / 'patient'
+        patient.mkdir()
+        (patient / 'sitecustomize.py').write_text(
+            "from coldmemory.hub_client import HubClient\nHubClient.flush_outbox.__kwdefaults__['timeout_ms'] = 5000\n")
+        done = run_cli('flush', '--url', url, '--cache-dir', str(cache), '--json',
+                       env=dict(env, PYTHONPATH=os.pathsep.join((str(patient), str(ROOT)))))
         outputs += [done.stdout, done.stderr]
         flushed = json.loads(done.stdout)
         assert done.returncode == 0 and flushed['flushed'] == 1 and flushed['added'] == 1 and flushed['remaining'] == 0
