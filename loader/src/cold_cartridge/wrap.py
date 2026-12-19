@@ -20,7 +20,6 @@ HF_PREFIX = "hf://"
 HF_API_LIMIT = 4 << 20
 BLOCKING = ("CRITICAL", "HIGH")
 PEFT_FILES = ("adapter_config.json", "adapter_model.safetensors")
-PICKLE_SUFFIXES = (".bin", ".pt", ".pth", ".pkl", ".ckpt")
 CONVERTER = "convert_lora_to_gguf.py"
 UNPINNED = "0" * 64
 
@@ -43,7 +42,7 @@ def _layout(names, where):
         return "gguf", ggufs[0]
     if len(ggufs) > 1:
         _fail(f"{where} holds several .gguf files ({', '.join(ggufs[:4])}); pass the adapter file itself")
-    if any(n.lower().endswith(PICKLE_SUFFIXES) for n in names):
+    if any(n.lower().endswith(scan.PICKLE_SUFFIXES) for n in names):
         _fail(f"{where} only has pickle weights (.bin/.pt), which can run code when loaded; "
               "ask for adapter_model.safetensors or a .gguf adapter")
     _fail(f"no LoRA adapter in {where}: expected one .gguf file, or {PEFT_FILES[0]} + {PEFT_FILES[1]}")

@@ -349,6 +349,7 @@ removes private directories that a killed run left behind more than a day ago.
 - `--backend-url` trusts the server you point it at.
 - `base.runtime_sha256` is a note, not a check, because llama.cpp builds differ per platform.
 - The kit reads little-endian, single-file GGUF v3 only.
+- Pickle weights (`.bin`, `.pt`, `.pth`, `.pkl`, `.ckpt`) are never opened and make the result INCOMPLETE.
 
 ## Tests
 

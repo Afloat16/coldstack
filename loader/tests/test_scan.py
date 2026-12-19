@@ -890,7 +890,6 @@ def test_scan_hf_clean_repo_passes_without_false_positives(capsys, monkeypatch):
             {"rfilename": "README.md", "size": 500},
             {"rfilename": "config.json", "size": 180},
             {"rfilename": "tokenizer_config.json", "size": 120},
-            {"rfilename": "pytorch_model.bin", "size": 1000},
             {"rfilename": "model.safetensors", "size": 1000},
             {"rfilename": "model-q4.gguf"},
         ],
@@ -920,7 +919,7 @@ def test_scan_hf_clean_repo_passes_without_false_positives(capsys, monkeypatch):
     assert rep["revision"] == "main"
     assert rep["revision_pinned"] is False
     assert rep["commit_sha"] == sha
-    assert rep["siblings_checked"] == 6
+    assert rep["siblings_checked"] == 5
 
     monkeypatch.setattr(scan, "_hf_build_opener", lambda: opener)
     rc = cli.main(["scan", "--hf", "acme/clean-llm"])
@@ -1252,3 +1251,154 @@ def test_scan_hf_review_regressions_pin_mismatch_nested_automap_false_and_dir_re
     dir_txt = scan.format_report(scan.scan_directory(local_dir))
     assert "STATUS: CLEAN (directory)" in dir_txt
     assert "bundled binaries" not in dir_txt
+
+
+def test_pickle_folder_is_incomplete_and_text_names_file(tmp_path, capsys):
+    folder = tmp_path / "pickle_dir"
+    folder.mkdir()
+    (folder / "config.json").write_text('{"model_type": "qwen2"}', encoding="utf-8")
+    (folder / "pytorch_model.bin").write_bytes(b"\x80\x04pickle")
+
+    rep = scan.scan_directory(folder)
+    assert rep["status"] == "INCOMPLETE"
+    assert rep["incomplete"] is True
+    assert {"file": "pytorch_model.bin", "reason": scan.PICKLE_SKIP_REASON} in rep["skipped_files"]
+
+    assert scan.main([str(folder)]) == 2
+    out = capsys.readouterr().out
+    assert "STATUS: INCOMPLETE (directory)" in out
+    assert "pytorch_model.bin" in out
+    assert scan.PICKLE_SKIP_REASON in out
+
+
+def test_pickle_folder_os_walk_walker_marks_incomplete(tmp_path, monkeypatch):
+    folder = tmp_path / "pickle_walk"
+    folder.mkdir()
+    (folder / "config.json").write_text('{"model_type": "qwen2"}', encoding="utf-8")
+    (folder / "pytorch_model.bin").write_bytes(b"\x80\x04pickle")
+    monkeypatch.setattr(scan.os, "supports_dir_fd", frozenset())
+
+    rep = scan.scan_directory(folder)
+    assert rep["status"] == "INCOMPLETE"
+    assert rep["incomplete"] is True
+    assert {"file": "pytorch_model.bin", "reason": scan.PICKLE_SKIP_REASON} in rep["skipped_files"]
+
+
+@pytest.mark.parametrize("suffix", scan.PICKLE_SUFFIXES)
+def test_each_pickle_suffix_upper_and_in_subfolder(tmp_path, suffix):
+    folder = tmp_path / f"pickles_{suffix.strip('.')}"
+    (folder / "sub").mkdir(parents=True)
+    (folder / f"weights{suffix}").write_bytes(b"pickle")
+    (folder / "sub" / f"WEIGHTS{suffix.upper()}").write_bytes(b"pickle")
+
+    rep = scan.scan_directory(folder)
+    assert rep["status"] == "INCOMPLETE"
+    assert rep["incomplete"] is True
+    assert {s["file"] for s in rep["skipped_files"]} == {
+        f"weights{suffix}",
+        f"sub/WEIGHTS{suffix.upper()}",
+    }
+    assert all(s["reason"] == scan.PICKLE_SKIP_REASON for s in rep["skipped_files"])
+
+
+def test_single_pickle_file_scan_path_and_main(tmp_path, capsys):
+    path = tmp_path / "pytorch_model.bin"
+    path.write_bytes(b"\x80\x04pickle")
+
+    rep = scan.scan_path(path)
+    assert rep["status"] == "INCOMPLETE"
+    assert rep["incomplete"] is True
+    assert rep["skip_reason"] == scan.PICKLE_SKIP_REASON
+    assert rep["skipped_files"] == [{"file": str(path), "reason": scan.PICKLE_SKIP_REASON}]
+    rendered = scan.format_report(rep)
+    assert "STATUS: INCOMPLETE" in rendered
+    assert "pytorch_model.bin" in rendered
+    assert scan.PICKLE_SKIP_REASON in rendered
+
+    assert scan.main([str(path)]) == 2
+    out = capsys.readouterr().out
+    assert "pytorch_model.bin" in out
+    assert scan.PICKLE_SKIP_REASON in out
+
+    assert scan.main([str(path), "--json"]) == 2
+    parsed = json.loads(capsys.readouterr().out)
+    assert parsed["status"] == "INCOMPLETE"
+    assert parsed["skip_reason"] == scan.PICKLE_SKIP_REASON
+    assert parsed["skipped_files"] == [{"file": str(path), "reason": scan.PICKLE_SKIP_REASON}]
+
+
+def test_hf_repo_pickle_file_marks_incomplete():
+    sha = "a" * 40
+    api_payload = json.dumps({
+        "id": "acme/pickled",
+        "sha": sha,
+        "siblings": [
+            {"rfilename": "config.json", "size": 40},
+            {"rfilename": "pytorch_model.bin", "size": 1000},
+        ],
+    }).encode("utf-8")
+    routes = {
+        "https://huggingface.co/api/models/acme/pickled": api_payload,
+        f"https://huggingface.co/acme/pickled/resolve/{sha}/config.json": b'{"model_type": "qwen2"}',
+    }
+    opener, seen_urls = _make_mock_hf_opener(routes)
+    rep = scan.scan_hf_repo("acme/pickled", opener=opener)
+    assert rep["status"] == "INCOMPLETE"
+    assert rep["incomplete"] is True
+    assert rep["findings"] == []
+    assert {"file": "pytorch_model.bin", "reason": scan.PICKLE_SKIP_REASON} in rep["skipped_files"]
+    assert not any("pytorch_model.bin" in url for url in seen_urls)
+    rendered = scan.format_report(rep)
+    assert "STATUS: INCOMPLETE (hf_repo)" in rendered
+    assert "pytorch_model.bin" in rendered
+    assert scan.PICKLE_SKIP_REASON in rendered
+
+
+def test_scan_local_pickle_files_in_lm_studio_and_hf_cache(tmp_path):
+    import os
+
+    lm = tmp_path / "lmstudio"
+    lm_dir = lm / "org" / "model"
+    lm_dir.mkdir(parents=True)
+    (lm_dir / "config.json").write_text('{"model_type": "qwen2"}', encoding="utf-8")
+    (lm_dir / "pytorch_model.bin").write_bytes(b"\x80\x04pickle")
+
+    hub = tmp_path / "hf_hub"
+    model_dir = hub / "models--org--pickled"
+    snap = model_dir / "snapshots" / "rev1"
+    blobs = model_dir / "blobs"
+    snap.mkdir(parents=True)
+    blobs.mkdir(parents=True)
+    cfg_blob = blobs / ("a" * 40)
+    cfg_blob.write_text('{"model_type": "qwen2"}', encoding="utf-8")
+    os.symlink(os.path.relpath(cfg_blob, snap), snap / "config.json")
+    weight_blob = blobs / ("b" * 40)
+    weight_blob.write_bytes(b"\x80\x04pickle")
+    os.symlink(os.path.relpath(weight_blob, snap), snap / "pytorch_model.bin")
+
+    rep = scan.scan_local(
+        ollama_dir=tmp_path / "no-ollama",
+        lm_studio_dirs=[lm],
+        hf_cache_dir=hub,
+    )
+    assert rep["status"] == "INCOMPLETE"
+    assert rep["incomplete"] is True
+    assert len(rep["skipped_files"]) == 2
+    assert all(s["reason"] == scan.PICKLE_SKIP_REASON for s in rep["skipped_files"])
+    assert any(s["file"].endswith("org/model/pytorch_model.bin") for s in rep["skipped_files"])
+    assert {"file": "org/pickled/pytorch_model.bin", "reason": scan.PICKLE_SKIP_REASON} in rep["skipped_files"]
+    rendered = scan.format_report(rep)
+    assert "0 findings (INCOMPLETE)" in rendered
+    assert "Skipped (2):" in rendered
+    assert "pytorch_model.bin" in rendered
+    assert scan.PICKLE_SKIP_REASON in rendered
+
+
+def test_folder_with_only_config_json_stays_clean(tmp_path):
+    folder = tmp_path / "clean_only_config"
+    folder.mkdir()
+    (folder / "config.json").write_text('{"model_type": "qwen2"}', encoding="utf-8")
+    rep = scan.scan_directory(folder)
+    assert rep["status"] == "CLEAN"
+    assert rep["incomplete"] is False
+    assert rep["skipped_files"] == []

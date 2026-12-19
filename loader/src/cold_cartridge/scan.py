@@ -394,6 +394,8 @@ MAX_FINDINGS_PER_FILE = 256
 MAX_AGGREGATE_FINDINGS = 512
 SKIP_DIRS = frozenset({".git", "__pycache__"})
 WEIGHT_SUFFIXES = (".gguf", ".safetensors")
+PICKLE_SUFFIXES = (".bin", ".pt", ".pth", ".pkl", ".ckpt")
+PICKLE_SKIP_REASON = "pickle file, which can run code when loaded; not checked"
 HF_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 HF_REVISION_RE = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
 HF_COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
@@ -2096,10 +2098,14 @@ def scan_directory(
                 finally:
                     os.close(sub_fd)
                 continue
-            if not (entry.lower().endswith(WEIGHT_SUFFIXES) or is_sidecar_filename(entry)):
+            is_pickle = entry.lower().endswith(PICKLE_SUFFIXES)
+            if not (is_pickle or entry.lower().endswith(WEIGHT_SUFFIXES) or is_sidecar_filename(entry)):
                 continue
             if not stat.S_ISREG(st.st_mode):
                 skipped_files.append({"file": rel, "reason": "non-regular file"})
+                continue
+            if is_pickle:
+                skipped_files.append({"file": rel, "reason": PICKLE_SKIP_REASON})
                 continue
             try:
                 fd = _open_regular_fd(entry, dir_fd=dir_fd, follow=False)
@@ -2149,9 +2155,14 @@ def scan_directory(
             dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not (cur_path / d).is_symlink())
             for fname in sorted(files):
                 fp = cur_path / fname
-                if fp.is_symlink() or not (fname.lower().endswith(WEIGHT_SUFFIXES) or is_sidecar_filename(fname)):
+                if fp.is_symlink():
                     continue
                 rel = fp.relative_to(root_path).as_posix()
+                if fname.lower().endswith(PICKLE_SUFFIXES):
+                    skipped_files.append({"file": rel, "reason": PICKLE_SKIP_REASON})
+                    continue
+                if not (fname.lower().endswith(WEIGHT_SUFFIXES) or is_sidecar_filename(fname)):
+                    continue
                 try:
                     fd = _open_regular_fd(fp, follow=False)
                 except OSError as exc:
@@ -2202,6 +2213,26 @@ def scan_path(path: Path | str, *, compute_sha256: bool = True) -> dict[str, Any
         return scan_directory(p, compute_sha256=compute_sha256)
     if not p.exists():
         raise FileNotFoundError(f"Path not found: {p}")
+    if p.name.lower().endswith(PICKLE_SUFFIXES):
+        return {
+            "file": str(p),
+            "bytes": p.stat().st_size,
+            "sha256": None,
+            "kind": "pickle",
+            "architecture": None,
+            "n_tensors": 0,
+            "n_metadata_keys": 0,
+            "chat_template_keys": [],
+            "eof_check": "not_checked",
+            "expected_eof": None,
+            "trailing_bytes": None,
+            "status": "INCOMPLETE",
+            "flagged": False,
+            "incomplete": True,
+            "skip_reason": PICKLE_SKIP_REASON,
+            "skipped_files": [{"file": str(p), "reason": PICKLE_SKIP_REASON}],
+            "findings": [],
+        }
     if p.name.lower().endswith(".gguf"):
         return scan_gguf(p, compute_sha256=compute_sha256)
     if p.name.lower().endswith(".safetensors"):
@@ -2446,6 +2477,7 @@ def scan_hf_repo(
     gguf_candidates: list[tuple[str, list[str]]] = []
     risky_files: list[tuple[str, str, str, str]] = []
     python_files: list[str] = []
+    skipped_files: list[dict[str, Any]] = []
     siblings_checked = 0
     for sib in meta["siblings"]:
         if not isinstance(sib, dict):
@@ -2459,6 +2491,8 @@ def scan_hf_repo(
         if risky is not None:
             severity, code, detail = risky
             risky_files.append((rfilename, severity, code, detail))
+        if rfilename.lower().endswith(PICKLE_SUFFIXES):
+            skipped_files.append({"file": rfilename, "reason": PICKLE_SKIP_REASON})
         if rfilename.lower().endswith(".py"):
             python_files.append(rfilename)
         size = sib.get("size") if isinstance(sib.get("size"), int) else None
@@ -2474,7 +2508,6 @@ def scan_hf_repo(
 
     gguf_reports: list[dict[str, Any]] = []
     sidecar_reports: list[dict[str, Any]] = []
-    skipped_files: list[dict[str, Any]] = []
     findings: list[dict[str, Any]] = []
     retention_budget = [MAX_AGGREGATE_FINDINGS]
 
@@ -3229,6 +3262,9 @@ def _scan_lm_studio_dir(
             if fp.is_symlink():
                 continue
             low = fname.lower()
+            if low.endswith(PICKLE_SUFFIXES):
+                skipped_files.append({"file": str(fp), "reason": PICKLE_SKIP_REASON})
+                continue
             if low.endswith(".gguf"):
                 tpls: dict[str, str] = {}
                 rep = _scan_gguf_safe(fp, compute_sha256=compute_sha256, family=family, _out_templates=tpls)
@@ -3338,14 +3374,18 @@ def _scan_hf_cache_dir(
                 for fname in sorted(files):
                     entry = cur_path / fname
                     low = fname.lower()
+                    is_pickle = low.endswith(PICKLE_SUFFIXES)
                     is_gguf = low.endswith(".gguf")
                     is_tok = low == "tokenizer_config.json"
                     is_tpl = low.startswith("chat_template") and (low.endswith((".jinja", ".jinja2", ".j2")) or low == "chat_template")
                     is_cfg = low == "config.json"
-                    if not (is_gguf or is_tok or is_tpl or is_cfg):
+                    if not (is_pickle or is_gguf or is_tok or is_tpl or is_cfg):
                         continue
                     rel_in_snap = entry.relative_to(snap_dir).as_posix()
                     display = f"{repo_label}/{rel_in_snap}"
+                    if is_pickle:
+                        skipped_files.append({"file": display, "reason": PICKLE_SKIP_REASON})
+                        continue
                     if entry.is_symlink():
                         if not allowed_roots:
                             skipped_files.append({"file": str(entry), "reason": "symlink escapes HF cache blobs dir"})
@@ -3603,6 +3643,11 @@ def format_report(report: dict[str, Any]) -> str:
             lines.append("EOF check: header_only_remote (trailing bytes not checked on partial remote GGUF headers)")
         if report.get("incomplete"):
             lines.append("Coverage: INCOMPLETE (one or more files were skipped, unreadable, or exceeded header/size budget)")
+        if report.get("skipped_files"):
+            lines.append("")
+            lines.append(f"Skipped ({len(report['skipped_files'])}):")
+            for s in report["skipped_files"][:20]:
+                lines.append(f"  {_sanitize_terminal(s['file'])}: {_sanitize_terminal(s['reason'])}")
         empty_msg = (
             "Findings: 0 (no trojan chat templates, sidecar payloads, "
             "bundled binaries, remote-code hooks, or metadata anomalies detected)"
@@ -3639,6 +3684,8 @@ def format_report(report: dict[str, Any]) -> str:
     ]
     if report.get("sha256"):
         lines.append(f"SHA-256: {report['sha256']}")
+    if report.get("skip_reason"):
+        lines.append(f"Skipped: {_sanitize_terminal(report['skip_reason'])}")
     lines.append(
         f"Tensors: {report['n_tensors']} | Metadata keys: {report['n_metadata_keys']} | "
         f"EOF check: {_sanitize_terminal(report['eof_check'])} (trailing={report['trailing_bytes']})"
