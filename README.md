@@ -15,9 +15,9 @@ AI memory and signed `.cold` cartridge tooling that runs on your own hardware, y
 | **7-compaction persistence** (OpenBot `0.84.0`) | **`35/35`** (`17/17` changed/deleted/cross-agent) vs **`26/35`** (`8/17`) stock |
 | **Scale on an 89,494-note Markdown archive** | **`75.8 MiB`** cgroup RAM (down from `10.88 GB`, **`143×`**); warm L0 brief took **`32.6–38.8 ms`** (down from `24 min`, **`>40,000×`**). Both measured 2026-12-05, on a live personal notes vault on a `2.4 GHz` Intel Xeon E5-2470 v2 server |
 | **MCP schema tax** (`--tools memory_ask`) | **`196`** `o200k_base` wire tokens (`234` default-spaced `{"tools": ...}` JSON) vs **`2,307`** (`claude-mem`) / **`7,481`** (`Basic Memory`) / **`8,183`** (`MemPalace`) |
-| **Ingest cost & dependencies** | **`$0`** LLM calls at ingest · **`0`** runtime dependencies · **`3.18 s`** fresh venv to first live `file:line` cite |
+| **Ingest cost & dependencies** | **`$0`** LLM calls at ingest · **`0`** runtime dependencies · **`3.18 s`** fresh venv to first live `file:line` cite (published 2026-12-05 with `v0.3.2`) |
 
-Raw benchmark JSON receipts & methodology: **[coldstack.dev/proof](https://coldstack.dev/proof)** · **[Reproducible 30s MCP Server Comparison](benchmarks/mcp-comparison/README.md)** (ColdMemory vs Basic Memory vs `server-memory` vs MemPalace vs `mcp-memory-keeper`) · [LongMemEval-S JSON](https://coldstack.dev/receipts/coldmemory-longmemeval-e2e.json) · [LoCoMo JSON](https://coldstack.dev/receipts/coldmemory-locomo-e2e.json)
+Raw benchmark JSON receipts & methodology: **[coldstack.dev/proof](https://coldstack.dev/proof)** · **[Reproducible MCP Server Comparison](benchmarks/mcp-comparison/README.md)** (ColdMemory vs Basic Memory vs `server-memory` vs MemPalace vs `mcp-memory-keeper`) · [LongMemEval-S JSON](https://coldstack.dev/receipts/coldmemory-longmemeval-e2e.json) · [LoCoMo JSON](https://coldstack.dev/receipts/coldmemory-locomo-e2e.json)
 
 ---
 
@@ -109,7 +109,7 @@ cold-cartridge --help
 
 - **500-context-reset endurance (Memory Arena):** **`90.6%`** (`453/500`) rules kept across 500 resets with **`0%`** stale bleed (`89.8%` live rules kept, `413/460`, vs `22.4%`–`69.4%` for tested local rivals; measured on `v0.7.1`, unchanged retrieval/hook routing in `v0.7.2`).
 - **LongMemEval-S (`500` Qs):** **`96.6%`** `R@5 any` / **`90.0%`** `all@5` pure stdlib (**`92.3%`** opt-in CPU hybrid `potion-retrieval-32M`), **`100%`** (`775/775`) live `file:line` cites, **`91.0%`** E2E (`455/500`, `claude-sonnet-5-5` reader / `gpt-6-luna` judge).
-- **LoCoMo (`1,986` Qs):** **`91.9%`** Cat 1–4 / **`93.3%`** all-5 Session R@10 pure stdlib (**`3.7 ms`** p50 search over all `1,986` questions on a `2.4 GHz` Intel Xeon E5-2470 v2 server, **`34.6 MB`** peak RSS, **`9,200/9,200 = 100%`** live `file:line` cites), **`83.1%`** Cat 1–4 / **`79.4%`** all-5 E2E (**`62.1%`** official F1, same reader/judge).
+- **LoCoMo (`1,986` Qs):** **`91.9%`** Cat 1–4 / **`93.3%`** all-5 Session R@10 pure stdlib (**`3.6 ms`** p50 search over all `1,986` questions on a `2.4 GHz` Intel Xeon E5-2470 v2 server, **`34.6 MB`** peak RSS, **`9,200/9,200 = 100%`** live `file:line` cites), **`83.1%`** Cat 1–4 / **`79.4%`** all-5 E2E (**`62.1%`** official F1, same reader/judge).
 - *Disclosure:* E2E runs above use `claude-sonnet-5-5` reader + `gpt-6-luna` judge (not same-reader against published `gpt-4o` / `Gemini-3 Pro` rows); raw per-question JSON is published at [coldstack.dev/proof](https://coldstack.dev/proof). In the 7-compaction OpenBot benchmark (`35/35` vs `26/35`), stock compaction kept in-chat edits and missed out-of-band `rm` deletions and cross-agent writes.
 
 ### Beating Stale-Log Repetition + Instant `rm` Forget

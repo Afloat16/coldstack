@@ -26,7 +26,7 @@ onboarding leaked in. Controls stop a gate that refuses everything from scoring 
 Grading checks what ColdMemory shows the model: the evidence strings must appear in the answer. The model
 still has to do the arithmetic.
 
-## Results
+## Results, 2026-12-16
 
 Untouched `main` against this change, three seeds, same generator. Accuracy is the share of questions graded
 correct; seed 7 / 11 / 23.

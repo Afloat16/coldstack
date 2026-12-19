@@ -89,7 +89,7 @@ to set up.
   corrections appear directly under the excerpt they are about. A message too unclear to apply is named beside the total.
 
 A question that does not map onto your records goes to the normal search, and a filter word it could not apply is named.
-The first count or list question in a process reads every note once, which took about 3 seconds for 5,000 notes. Above
+The first count or list question in a process reads every note once, which took about 3 seconds for 5,000 notes on 2026-12-16. Above
 10,000 notes `memory_ask` skips that read until `memory_query` has done it.
 
 Two extra tools are off by default to keep the tool list short. Add them with
@@ -262,7 +262,7 @@ coldmemory sync-notion --out ~/.local/share/coldmemory-notion --database-id "<da
 coldmemory init --notion --notion-out ~/.local/share/coldmemory-notion
 ```
 
-- **Zero recall slowdown:** Notion pages are mirrored into plain local Markdown files with YAML frontmatter and indexed as a normal `notion:` source, keeping ColdMemory's sub-2 ms recall path untouched. Notion pages larger than 1 MiB are truncated with an explicit warning so they remain indexable.
+- **Zero recall slowdown:** Notion pages are mirrored into plain local Markdown files with YAML frontmatter and indexed as a normal `notion:` source, leaving ColdMemory's recall path untouched. Notion pages larger than 1 MiB are truncated with an explicit warning so they remain indexable.
 - **Mirror sync vs `--reindex`:** Running `coldmemory sync-notion` without `--reindex` updates and deletes Markdown files in the local mirror folder only (unchanged pages are skipped without refetching blocks, and archived, trashed, deleted, or unshared pages are removed from the mirror). Add `--reindex` to also refresh matching local unsigned private bundles right away (or clear an unsigned bundle if its last mirrored note was retired). Signed (`v2`) and trained bundles are never modified automatically by `--reindex` (a warning is printed instead); recompile and sign a new revision explicitly to update signed scopes.
 - **Token safety:** Pass your token through `COLDMEMORY_NOTION_TOKEN`, `NOTION_TOKEN`, a custom `--token-env VAR`, or an owner-only `chmod 600` JSON file at `~/.config/coldmemory/notion.json` (`{"token": "..."}`). Tokens are never written to Markdown or sync state, and requests only talk to `https://api.notion.com` with redirects disabled.
 

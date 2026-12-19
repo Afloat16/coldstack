@@ -1,4 +1,5 @@
 import fcntl
+import gzip
 import hashlib
 import io
 import json
@@ -279,12 +280,17 @@ def test_verify_accepts_a_fresh_archive(archive):
 
 
 @pytest.mark.parametrize("where", [0.25, 0.5, 0.75])
-def test_verify_rejects_a_flipped_byte_in_the_compressed_archive(archive, where):
-    data = bytearray(archive.read_bytes())
+def test_verify_rejects_a_flipped_byte_that_changes_the_contents(archive, where):
+    """Gzip can store the same bytes in more than one way, so a flipped bit may leave the contents as they were."""
+    good = archive.read_bytes()
+    data = bytearray(good)
     data[int(len(data) * where)] ^= 0x01
     archive.write_bytes(bytes(data))
-    with pytest.raises(SnapshotError):
+    try:
         snap.verify(archive)
+    except SnapshotError:
+        return
+    assert gzip.decompress(data) == gzip.decompress(good)
 
 
 def test_verify_rejects_an_invalid_gzip_checksum(archive):

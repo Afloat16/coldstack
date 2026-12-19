@@ -5,7 +5,7 @@ Every step reads live lines that hold the whole name. A line that a newer one re
 import heapq
 import math
 import re
-from collections import namedtuple
+from collections import OrderedDict, namedtuple
 from functools import lru_cache
 from itertools import takewhile
 
@@ -27,6 +27,7 @@ _NUMBER = re.compile(r"(?<![\w.,])[$€£]?\d[\d.,:]*\w*%?")
 _MARKER = re.compile(r"^\s*(?:(?:[-*+>|]|\d+[.)])\s+)*")
 _DAY = re.compile(r"\b(?:19|20)\d\d-\d\d-\d\d\b")
 _WORD = re.compile(r"[a-z0-9]+")
+_FOLD = {0x130: "i", 0x131: "i", 0x17F: "s", 0x212A: "k"}
 _ENDS = re.compile(r"[.!?:;|]\W*$")
 _BLOCK = re.compile(r"\s*(?:[-*+>|#]|\d+[.)]\s|```)")
 _CHANGE = re.compile(r"\b(?:now|no longer|anymore|any more|chang\w+|switch\w+|mov(?:ed|ing)|migrat\w+|replac\w+|instead|"
@@ -57,7 +58,7 @@ Fact = namedtuple("Fact", "line name found")
 Trail = namedtuple("Trail", "facts names found weight replaced")
 
 
-@lru_cache(maxsize=1 << 12)
+@lru_cache(maxsize=1 << 16)
 def _phrase(name):
     """Matches the whole name. One capitalized word must keep its case, so Storage is not every use of storage."""
     flags = 0 if " " not in name and name[:1].isupper() else re.I
@@ -107,8 +108,19 @@ def numbers(line):
     return _NUMBER.findall(text)
 
 
+_SENT_SPLIT = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9])")
+_ABBREV_END = re.compile(r"(?:^|\s)(?:[A-Z][a-z]{0,2}|[A-Z])\.$")
+
+
+@lru_cache(maxsize=1 << 16)
 def _past(text, name):
     """True when every mention of name in text says it is no longer so, as in "moved from NAME to another"."""
+    if " " not in name:
+        if name[:1].isupper():
+            if name not in text:
+                return False
+        elif name.isascii() and text.isascii() and name.lower() not in text.lower():
+            return False
     spots = list(_phrase(name).finditer(text))
     return bool(spots) and all(_WAS.search(text[:m.start()]) or _GONE.match(text[m.end():]) or _ENDED.search(text[:m.start()])
                                or _FROM.search(text[:m.start()]) and (_TO.match(text[m.end():])
@@ -119,16 +131,38 @@ def _past(text, name):
 def _sentences(text):
     """Sentences of text. A short capitalized word with a dot, such as Dr. or St., does not end one."""
     parts = []
-    for part in re.split(r"(?<=[.!?])\s+(?=[A-Z0-9])", text.strip()):
-        if parts and re.search(r"(?:^|\s)(?:[A-Z][a-z]{0,2}|[A-Z])\.$", parts[-1]):
+    for part in _SENT_SPLIT.split(text.strip()):
+        if parts and _ABBREV_END.search(parts[-1]):
             parts[-1] += " " + part
         else:
             parts.append(part)
     return [p for p in parts if p]
 
 
-def _lines(note):
-    """The note's statements. A wrapped sentence is one statement; a long paragraph is one statement per sentence."""
+def _build_word_index(lines):
+    """Only the four letters in _FOLD match an ASCII letter when case is ignored, so they are read as it first and
+    every line can be indexed."""
+    words, held = {}, {}
+    for at, line in enumerate(lines):
+        for each in line.names:
+            held.setdefault(each, set()).add(at)
+        for word in _WORD.findall(f"{line.text}\n{line.context}".translate(_FOLD).lower()):
+            words.setdefault(word, set()).add(at)
+    return words, held
+
+
+_LINES_CACHE = OrderedDict()
+_LINES_CACHE_MAX = 2048
+
+
+def _lines_and_words(note):
+    """The note's statements and ASCII word index, cached by immutable content digest."""
+    cache_key = (note.key, note.sha256, note.title, note.date) if note.sha256 else None
+    if cache_key is not None:
+        cached = _LINES_CACHE.get(cache_key)
+        if cached is not None:
+            _LINES_CACHE.move_to_end(cache_key)
+            return cached
     lines, out = note.lines, []
     for begin, heading, end in note.sections:
         context = f"{note.title}\n{heading}" if heading != note.title else note.title
@@ -150,7 +184,17 @@ def _lines(note):
             day = said[0] if said else note_date(heading) or note.date
             for part in _sentences(text):
                 out.append(Line(note.key, (first, heading, number), part, f"{context}\n{header}", day, names_in(part)))
-    return out
+    result = (tuple(out), _build_word_index(out))
+    if cache_key is not None:
+        _LINES_CACHE[cache_key] = result
+        while len(_LINES_CACHE) > _LINES_CACHE_MAX:
+            _LINES_CACHE.popitem(last=False)
+    return result
+
+
+def _lines(note):
+    """The note's statements. A wrapped sentence is one statement; a long paragraph is one statement per sentence."""
+    return _lines_and_words(note)[0]
 
 
 class Finder:
@@ -161,10 +205,21 @@ class Finder:
         self.notes, self.index = engine.corpus.notes, engine._disk_index
         self.asked = set(terms(query))
         self.ids, self.lines, self.words, self.given, self.best, self.known, self.replaced = {}, {}, {}, {}, {}, {}, {}
+        self._note_cache, self._note_ids, self._keys_by_id, self._said_cache = {}, {}, {}, {}
         self.visits = 0
         self.rest_words = {}
         self.weights = {}
         self.weights = {t: engine._idf(t) for t in self.asked if self.index.term_df(t)}
+
+    def _note(self, key):
+        if key not in self._note_cache:
+            self._note_cache[key] = self.notes[key] if self.engine.corpus.has(key) else None
+        return self._note_cache[key]
+
+    def _key_for(self, number):
+        if number not in self._keys_by_id:
+            self._keys_by_id[number] = self.index.get_key(number)
+        return self._keys_by_id[number]
 
     def weight(self, found):
         return math.fsum(self.weights.get(t, 0.0) for t in found)
@@ -176,13 +231,21 @@ class Finder:
         return self.ids[term]
 
     def note_ids(self, name):
-        words = [self.holding(t) for t in dict.fromkeys(self.terms(name))]
-        return set.intersection(*sorted(words, key=len)) if words else set()
+        if name not in self._note_ids:
+            words = [self.holding(t) for t in dict.fromkeys(self.terms(name))]
+            self._note_ids[name] = set.intersection(*sorted(words, key=len)) if words else set()
+        return self._note_ids[name]
+
+    def _may_hold(self, name, left):
+        ids = self.note_ids(name)
+        if not ids:
+            return False
+        return any(not ids.isdisjoint(self.holding(t)) for t in left)
 
     def promise(self, name, left, via=None):
         """The most question weight that one current line about the name holds. Notes are checked first, so a name
         whose notes hold none of it is never read. The best two lines are kept, so skipping `via` costs no reread."""
-        if not any(number in self.holding(t) for number in self.note_ids(name) for t in left):
+        if not self._may_hold(name, left):
             return 0.0
         key = name, frozenset(left)
         if key not in self.best:
@@ -199,14 +262,15 @@ class Finder:
         if len(ids) > MAX_NOTES:
             ranked = [h.key for h in self.engine.search(name, MAX_NOTES // 2, per_note=1)[0]]
             first = sorted(ids, key=lambda n: -self.weight(t for t in left if n in self.holding(t)))[:MAX_NOTES // 2]
-            keys = list(dict.fromkeys([*ranked, *map(self.index.get_key, first)]))
+            keys = list(dict.fromkeys([*ranked, *map(self._key_for, first)]))
         else:
-            keys = [self.index.get_key(n) for n in sorted(ids)]
+            keys = [self._key_for(n) for n in sorted(ids)]
         for key in keys:
-            if not self.engine.corpus.has(key) or self.notes[key].stale:
+            note = self._note(key)
+            if note is None or note.stale:
                 continue
             if key not in self.lines:
-                self.lines[key] = _lines(self.notes[key])
+                self.lines[key], self.words[key] = _lines_and_words(note)
             lines = self.lines[key]
             found += [lines[at] for at in self.maybe(key, name)
                       if _alone(name, lines[at].text, lines[at].names) or phrase.search(lines[at].context)]
@@ -214,58 +278,65 @@ class Finder:
         return self.known[name]
 
     def maybe(self, key, name):
-        """Positions of the note's lines that may hold the name, in order. An ASCII line, with its context, that lacks
-        one of an ASCII name's words cannot match it, so a long note is not read again for each name it holds."""
+        """Positions of the note's lines that may hold the name, in order. A line, with its context, that lacks one of
+        an ASCII name's words cannot match it, so a long note is not read again for each name it holds."""
         lines = self.lines[key]
         if key not in self.words:
-            words, held, other = {}, {}, set()
-            for at, line in enumerate(lines):
-                for each in line.names:
-                    held.setdefault(each, set()).add(at)
-                text = f"{line.text}\n{line.context}"
-                if text.isascii():
-                    for word in _WORD.findall(text.lower()):
-                        words.setdefault(word, set()).add(at)
-                else:
-                    other.add(at)
-            self.words[key] = words, held, other
-        words, held, other = self.words[key]
+            self.words[key] = _build_word_index(lines)
+        words, held = self.words[key]
         parts = _WORD.findall(name.lower())
         if not parts or not name.isascii():
             return range(len(lines))
-        return sorted(set.intersection(*(words.get(p, set()) for p in parts)) | held.get(name, set()) | other)
+        return sorted(set.intersection(*(words.get(p, set()) for p in parts)) | held.get(name, set()))
 
     def current(self, name, lines):
         """Drop every line that a newer line about the same name replaced. A new line only replaces an old one holding
-        a value it calls past, and an ASCII line can only call past a value whose last word it holds, so each new line
-        reads just the old lines holding such a value."""
+        a value it calls past, and a line can only call past an ASCII value whose last word it holds, so each new line
+        reads just the old lines that hold such a value without calling it past."""
+        if len(lines) <= 1:
+            return list(lines)
         gone = set()
-        values = [[v for v in (*old.names, *numbers(old)) if v != name] for old in lines]
-        holders, ends = {}, {}
-        for at, held in enumerate(values):
-            for value in held:
-                holders.setdefault(value, set()).add(at)
-        for value in holders:
-            words = _WORD.findall(value.lower()) if value.isascii() else []
-            ends.setdefault(words[-1] if words else None, []).append(value)
-        for new in lines:
-            if not _CHANGE.search(new.text) or not _phrase(name).search(f"{new.text}\n{new.context}"):
-                continue
-            olds = range(len(lines))
-            if new.text.isascii():
-                maybe = (v for word in {*_WORD.findall(new.text.lower()), None} for v in ends.get(word, ()))
-                olds = sorted({at for v in maybe if _past(new.text, v) for at in holders[v]})
-            for at in olds:
-                old = lines[at]
-                if old is new or old.day and new.day and old.day > new.day or not (
-                        old.day and new.day and old.day < new.day or not _CHANGE.search(old.text) or
-                        old.key == new.key and old.section < new.section):
+        name_phrase = _phrase(name)
+        changers = [new for new in lines if _CHANGE.search(new.text) and name_phrase.search(f"{new.text}\n{new.context}")]
+        if changers:
+            values = [[v for v in (*old.names, *numbers(old)) if v != name] for old in lines]
+            holders, ends = {}, {}
+            for at, held in enumerate(values):
+                for value in held:
+                    if not _past(lines[at].text, value):
+                        holders.setdefault(value, set()).add(at)
+            for value in holders:
+                words = _WORD.findall(value.lower()) if value.isascii() else []
+                ends.setdefault(words[-1] if words else None, []).append(value)
+            for new in changers:
+                past_cache = {}
+
+                def _is_past_new(val):
+                    res = past_cache.get(val)
+                    if res is None:
+                        res = _past(new.text, val)
+                        past_cache[val] = res
+                    return res
+
+                words = {*_WORD.findall(new.text.translate(_FOLD).lower()), None}
+                olds = sorted({at for word in words for v in ends.get(word, ()) if _is_past_new(v)
+                               for at in holders[v]})
+                if not olds:
                     continue
-                said = [v for v in values[at] if _past(new.text, v)]
-                if any(not _past(old.text, v) for v in said) and (
-                        not _past(new.text, name) and (set(said) & set(old.names) or self.same_fact(name, old, new))):
-                    gone.add(old)
-                    self.replaced[old] = new
+                new_names_past = None
+                for at in olds:
+                    old = lines[at]
+                    if old is new or old.day and new.day and old.day > new.day or not (
+                            old.day and new.day and old.day < new.day or not _CHANGE.search(old.text) or
+                            old.key == new.key and old.section < new.section):
+                        continue
+                    said = [v for v in values[at] if _is_past_new(v)]
+                    if any(not _past(old.text, v) for v in said):
+                        if new_names_past is None:
+                            new_names_past = _past(new.text, name)
+                        if not new_names_past and (set(said) & set(old.names) or self.same_fact(name, old, new)):
+                            gone.add(old)
+                            self.replaced[old] = new
         rest = [line for line in lines if line not in gone]
         firsts = [line for line in rest if line.day and next(iter(line.names), None) == name
                   and len(self.values(name, line)) == 1]
@@ -321,7 +392,9 @@ class Finder:
         return len(peers.get((old.day, old.key), ())) <= 1 or old.key == new.key
 
     def said(self, line):
-        return self.asked & set(self.terms(f"{line.text}\n{line.context}"))
+        if line not in self._said_cache:
+            self._said_cache[line] = self.asked & set(self.terms(f"{line.text}\n{line.context}"))
+        return self._said_cache[line]
 
     def land(self, name, left):
         """Up to MAX_FACTS lines about the name that together hold the most of the question words in `left`."""
@@ -363,6 +436,8 @@ class Finder:
                         or _past(line.text, other) or _past(line.text, name)):
                     continue
                 if any(set(self.terms(other)) & set(self.terms(s)) and not _phrase(s).search(other) for s in seen):
+                    continue
+                if links <= 1 and not self._may_hold(other, left):
                     continue
                 if line not in self.about(other, left):
                     continue
@@ -415,10 +490,11 @@ class Finder:
         """Names the question uses that current notes hold, longest first."""
         found = dict.fromkeys(n for n, unsure in names_in(self.query).items() if not unsure)
         for hit in hits:
-            if not self.engine.corpus.has(hit.key) or self.notes[hit.key].stale:
+            note = self._note(hit.key)
+            if note is None or note.stale:
                 continue
             if hit.key not in self.lines:
-                self.lines[hit.key] = _lines(self.notes[hit.key])
+                self.lines[hit.key], self.words[hit.key] = _lines_and_words(note)
             for line in self.lines[hit.key]:
                 found.update((n, None) for n, unsure in line.names.items() if not unsure and n.lower() in self.query.lower()
                              and re.search(_phrase(n).pattern, self.query, re.I))
@@ -431,13 +507,14 @@ class Finder:
                     if not 0 < len(ids) <= MAX_NOTES:
                         continue
                     for number in sorted(ids)[:4]:
-                        key = self.index.get_key(number)
-                        if not self.engine.corpus.has(key):
+                        key = self._key_for(number)
+                        note = self._note(key)
+                        if note is None:
                             continue
                         if key not in self.lines:
-                            self.lines[key] = _lines(self.notes[key])
-                        if self.notes[key].title.lower() == phrase.lower():
-                            found[self.notes[key].title] = None
+                            self.lines[key], self.words[key] = _lines_and_words(note)
+                        if note.title.lower() == phrase.lower():
+                            found[note.title] = None
                         for line in self.lines.get(key, ()):
                             found.update((n, None) for n, unsure in line.names.items()
                                          if not unsure and n.lower() == phrase.lower() and n[:1].isupper())
@@ -468,7 +545,7 @@ class Finder:
             own = self.land(name, left)
             named = self.named(name, own)
             rest = self.weight(left - named)
-            held = self.weight(set().union(*(f.found - set(self.terms(self.notes[f.line.key].title))
+            held = self.weight(set().union(*(f.found - set(self.terms(self._note(f.line.key).title))
                                              for f in own)) - named) / rest if rest else 1.0
             answered = held if any(self.values(name, f.line) for f in own) else 0.0
             direct = max(direct, held)

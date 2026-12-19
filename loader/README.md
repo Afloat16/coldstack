@@ -43,7 +43,7 @@ uvx --from "git+https://github.com/coldstack-dev/coldstack#subdirectory=loader" 
   cold-cartridge verify-receipt chesterton_receipt.v1.json
 ```
 
-- **Live Hugging Face audit proof:** **55 top Hugging Face repos (`77.4M` downloads, `75/75` GGUF headers + `203` sidecars) audited in `79.5s` with `0 GB` downloaded** via pure HTTP `Range` header inspection.
+- **Live Hugging Face audit proof:** **55 top Hugging Face repos (`77.4M` downloads, `75/75` GGUF headers + `203` sidecars) audited in `79.5s` with `0 GB` downloaded** via pure HTTP `Range` header inspection (published 2026-12-06).
 - **Public demo catalog:** [`loader/catalog.json`](catalog.json) pins the 4 public signed `.cold` demo cartridges (`coldvoice-rewrite-v3-9b`, `anti-slop-editor-v2-9b`, `invoice-extract-v2-9b`, `json-repair-v1-9b`) and 2 public ColdVoice Check detectors (`coldvoice-check-large-v1.1`, `coldvoice-check-browser-v2`) hosted on [Hugging Face](https://huggingface.co/Coldstack).
 
 ### What `cold-cartridge` checks and runs

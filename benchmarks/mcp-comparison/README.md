@@ -1,6 +1,6 @@
 # Reproducible Local MCP Memory Server Comparison
 
-Run this benchmark yourself in ~30 seconds (Apache-2.0, zero API keys, fresh isolated installs from live PyPI and npm):
+Run this benchmark yourself (Apache-2.0, zero API keys, fresh isolated installs from live PyPI and npm):
 
 ```bash
 python3 benchmarks/mcp-comparison/compare_mcp_servers.py

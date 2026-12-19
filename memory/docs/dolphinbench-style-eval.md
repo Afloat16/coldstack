@@ -27,7 +27,7 @@ python3 benchmarks/dolphinbench_eval.py --json result.json
 **Stale bleed** is the share of tasks about changed facts where a quote shows an old value without the new one.
 **Flagged** is the share where the answer calls out of date the exact note that first stated a replaced value of that fact.
 
-## Results
+## Results, 2026-12-16
 
 Both runs used a Linux VM and the same seed. "Before" is `main` at b3ff549 with only the benchmark added. "After"
 adds the three fixes below.
