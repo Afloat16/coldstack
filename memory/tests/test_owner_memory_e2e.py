@@ -244,6 +244,20 @@ def test_large_owner_card_keeps_archive_quote_and_one_time_withdrawal(folder):
     assert "RETRACTED" not in repeat and "Queue.md" not in repeat
 
 
+def test_fresh_session_drops_changed_and_forgotten_diary_quotes(folder, tmp_path):
+    repo = _repo(tmp_path / "harbor")
+    project = owner_memory.project_key(repo)
+    push.record(folder, "decided: banner: Storm banners are amber.", project=project)
+    push.record(folder, "decided: queue: Use RabbitMQ for alerts.", project=project)
+    event = {"hook_event_name": "SessionStart", "source": "startup", "cwd": str(repo)}
+    first = push.handle(folder, dict(event, session_id="one"))[1]
+    assert "(decision:banner)" in first and "(decision:queue)" in first
+    ledger.forget(folder, "banner")
+    push.record(folder, "decided: queue: Use NATS for alerts.", project=project)
+    second = push.handle(folder, dict(event, session_id="two"))[1]
+    assert "NATS" in second and "amber" not in second and "RabbitMQ" not in second
+
+
 def test_five_day_layered_diary(store, folder, tmp_path):
     repo = _repo(tmp_path / "site", "git@github.com:acme/site.git")
     now = datetime(2026, 12, 5, 9, 0, tzinfo=timezone.utc)

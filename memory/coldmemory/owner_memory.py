@@ -709,6 +709,17 @@ def build_diary(folder, repo, *, threads=(), now=None, project=None):
     return project, text
 
 
+def _diary_decisions_current(folder, text):
+    cached = re.findall(r'owner: "(.*?)" \(decision:([a-z0-9-]+)\)', text)
+    if not cached:
+        return True
+    keys = {key for _, key in cached}
+    current = {(scrub(_clip(d.quote, limit)), d.key)
+               for root in (folder, rules_folder(folder)) for d in ledger.load(root) if d.key in keys
+               for limit in (FIRST_FACT_CHARS, FACT_CHARS)}
+    return all(item in current for item in cached)
+
+
 def diary(folder, repo, project, *, now=None):
     """The project's diary: the file when it was written for this project and day in the last DIARY_FRESH_SECONDS,
     else rebuilt without thread rows (the watcher adds those)."""
@@ -717,7 +728,8 @@ def diary(folder, repo, project, *, now=None):
     try:
         if time.time() - path.stat().st_mtime < DIARY_FRESH_SECONDS:
             text = path.read_text(encoding="utf-8").strip()
-            if text.startswith(DIARY_HEADER.format(project=project, day=now.date().isoformat())):
+            if (text.startswith(DIARY_HEADER.format(project=project, day=now.date().isoformat()))
+                    and _diary_decisions_current(folder, text)):
                 return text
     except OSError:
         pass

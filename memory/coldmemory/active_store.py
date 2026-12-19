@@ -45,15 +45,20 @@ def saved_store(home=None, env=None):
         return None
 
 
-def resolve(home=None, env=None):
-    """The active store as an absolute path string, for a command run without --store."""
+def configured_store(home=None, env=None):
+    """The store selected by the environment or a saved pointer, without guessing a fallback."""
     env = os.environ if env is None else env
     configured = env.get("COLDMEMORY_STORE", "").strip()
     if configured:
         if home is not None and (configured == "~" or configured.startswith("~/")):
             configured = str(home) + configured[1:]
         return os.path.abspath(os.path.expanduser(configured))
-    return saved_store(home, env) or fallback_store(home, env)
+    return saved_store(home, env)
+
+
+def resolve(home=None, env=None):
+    """The active store as an absolute path string, for a command run without --store."""
+    return configured_store(home, env) or fallback_store(home, env)
 
 
 def default_store(home=None, env=None):

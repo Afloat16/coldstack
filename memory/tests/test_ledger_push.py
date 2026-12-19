@@ -69,6 +69,26 @@ def test_a_newer_decision_for_the_same_key_supersedes_the_old_rule(store, book):
     assert "Sol 6.2 medium.\"" not in after.split("handoff")[0]
 
 
+def test_asking_a_captured_question_needs_independent_evidence(store, book):
+    question = "Which vendor supplies satellite imagery?"
+    ledger.capture(book, question)
+    assert ask(store, question).startswith("No verified match")
+    assert question in ask(store, "satellite imagery")
+    ledger.capture(book, "Orbit supplies satellite imagery. Can you confirm?")
+    answer = ask(store, question)
+    assert "Orbit supplies satellite imagery" in answer and question not in answer
+
+
+def test_forgotten_key_is_history_even_when_the_original_turn_matches(store, book):
+    ledger.capture(book, "decided: banner: The storm banner must be amber.")
+    question = "What is the storm banner color?"
+    assert "banner.md:" in ask(store, question)
+    ledger.forget(book, "banner")
+    answer = ask(store, question)
+    assert "turns.jsonl:1" in answer and "amber" in answer
+    assert "no decision in force for banner" in answer
+
+
 def test_every_owner_turn_is_searchable_at_once_and_general_questions_still_reach_the_archive(store, book):
     ledger.capture(book, "I sent you a tweet about Aditya running a 4090 at home, keep it")
     found = ask(store, "what did Aditya run at home?")

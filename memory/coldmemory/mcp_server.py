@@ -394,6 +394,8 @@ def ledger_answer(store, scopes, query, answer, read_only=(), max_words=None):
     asked, client = set(terms(query)) - {"not"}, [n.lower() for n in names_in(query)]
     for scope, folder, _ in loaded:
         rows = ledger.search_turns(folder, query, limit=None)
+        if query.rstrip().endswith("?"):
+            rows = [row for row in rows if row.get("context") or row["quote"] != query.strip()]
         keep = keep_named(query, [f"\n{row['quote']}\n{row.get('context', '')}" for row in rows])
         near = ledger.best_turns([row for row, kept in zip(rows, keep) if kept], query, NEAR_TURNS, client)
         shown = {row["line"]: " ".join(ledger._visible(row["quote"]).split())[:300] for row in near}
@@ -419,6 +421,11 @@ def ledger_answer(store, scopes, query, answer, read_only=(), max_words=None):
             if excerpts and row not in upstream and len(asked.intersection(terms(visible + " " + context))) * 2 < len(asked):
                 continue
             old = "; a newer message replaces it" if replaced.get(row["line"]) else recheck.get(row["line"], "")
+            for marked, _ in ledger.marked(row["quote"][:300]):
+                key, _, words = marked.partition(":")
+                key = key.strip().lower()
+                if words.strip() and ledger.KEY.fullmatch(key) and key not in winner:
+                    old += f", historical only, no decision in force for {key} in the searched ledger"
             lines = [f"- {folder.relative_to(ledger.store_of(folder))}/turns.jsonl:{row['line']} "
                      f"[{row['when'][:16].replace('T', ' ')}{old}]", f'  "{visible}"']
             if context:

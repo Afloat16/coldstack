@@ -65,6 +65,28 @@ def test_explicit_store_beats_env_and_pointer(room, monkeypatch):
     assert not (room / "saved").exists() and not (room / "from-env").exists()
 
 
+def test_forget_uses_the_same_saved_store_as_decide_and_decisions(room):
+    active_store.save(room / "saved")
+    assert _run("decide", "deploy-day", "Deploy on Thursday.").returncode == 0
+    assert "deploy-day" in _run("decisions").stdout
+    assert _run("forget", "--store", "", "deploy-day").returncode != 0
+    done = _run("forget", "deploy-day")
+    assert done.returncode == 0, done.stderr
+    listed = _run("decisions")
+    assert listed.returncode == 0 and "deploy-day" not in listed.stdout
+    assert not (room / "data" / "coldmemory").exists()
+
+
+def test_forget_does_not_guess_after_a_damaged_pointer(room):
+    fallback = active_store.default_store()
+    assert _run("decide", "--store", str(fallback), "deploy-day", "Deploy on Thursday.").returncode == 0
+    active_store.save(room / "saved")
+    Path(active_store.pointer_path()).write_text("broken", encoding="utf-8")
+    done = _run("forget", "deploy-day")
+    assert done.returncode != 0 and "--store" in done.stderr
+    assert "deploy-day" in _run("decisions", "--store", str(fallback)).stdout
+
+
 def test_every_entry_point_uses_the_one_resolver(room):
     active_store.save(room / "saved")
     want = room / "saved"

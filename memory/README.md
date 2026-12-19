@@ -54,6 +54,16 @@ coldmemory snapshot create --out backup.cmbackup.tar.gz   # SHA-256-checked stor
 coldmemory doctor                         # verifies Python, git, 0700 store, bundles, llm-wiki freshness, and live memory_ask
 ```
 
+### Upgrade or uninstall in a virtual environment
+
+Close the clients first. For an upgrade, activate the original environment, run `python -m pip install --upgrade coldmemory`, then check `coldmemory --version` and `coldmemory doctor`. Restart the clients so they load the new code.
+
+Uninstalling with pip leaves your store, MCP entries and hooks in place. Remove the integrations first to avoid errors at startup and on every prompt.
+
+1. Compare each file with the backup printed by the first `init --apply` or `connect --apply`. If nothing else changed, restore that backup. Keep a copy of the current file before editing.
+2. For new files or later edits, remove only the entries ColdMemory added. Look for `mcpServers.coldmemory` in `~/.claude.json` or your MCP client's JSON, and `[mcp_servers.coldmemory]` in `~/.codex/config.toml`. Remove only the `coldmemory.push` commands from `~/.claude/settings.json` and `~/.codex/hooks.json`, keeping unrelated hooks. Remove any groups left empty by that change.
+3. Run `python -m pip uninstall coldmemory` in the same environment. Reopen your clients and check that your other tools still work.
+
 ### Review a reversed decision
 
 Run `coldmemory audit /path/to/notes`. It compares single-line fields like
@@ -329,6 +339,8 @@ python3 -m coldmemory decisions --store "$STORE"
 python3 -m coldmemory.hooks_snippet claude-code --push --local-unsigned --store "$STORE"
 ```
 
+To withdraw a decision, use `coldmemory forget KEY`. It uses `COLDMEMORY_STORE` or the store saved by `init`. If neither is set, choose the store explicitly with `--store`. The original message remains searchable as history. See [memory controls](https://github.com/coldstack-dev/coldstack/blob/main/memory/docs/memory-control.md) to withdraw linked turns as well.
+
 Set `CLIENT_STORE` to a separate private store directory for each client's brand facts. Record the approval reference and the first date the fact must no longer be used.
 
 ```bash
@@ -392,7 +404,7 @@ The server also answers MCP `resources/list` and `resources/read` for three read
 
 ### Optional CPU hybrid retrieval
 
-Search is pure Python by default and needs no extra packages. To add a local dense index, install the optional extra from `coldstack/memory` with `pip install ".[hybrid]"` (for the 0.7.4 package use `pip install "coldmemory[hybrid]==0.7.4"`, which includes the `tokenizers<1` constraint), download an ONNX embedding model with its `tokenizer.json`, and set these variables in the server environment:
+Search is pure Python by default and needs no extra packages. To add a local dense index, install the optional extra from `coldstack/memory` with `pip install ".[hybrid]"` (for the 0.7.5 package use `pip install "coldmemory[hybrid]==0.7.5"`, which includes the `tokenizers<1` constraint), download an ONNX embedding model with its `tokenizer.json`, and set these variables in the server environment:
 
 | Variable | Effect |
 |---|---|

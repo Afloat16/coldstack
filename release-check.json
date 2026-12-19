@@ -28308,6 +28308,451 @@
       "source_sha256": "ff5c4daca2154d4a7a2c94fa298d82cf358c4a80dd02cdaebeb275e91d682219",
       "classification": "false-positive",
       "reason": "The public project address identifies the release author or committer, with no personal mailbox."
+    },
+    {
+      "scope": "tree",
+      "kind": "manual-review",
+      "path": "docs/assets/coldmemory-demo.svg",
+      "fingerprint": "199b9d0cd0d6ff65",
+      "line": 0,
+      "classification": "false-positive",
+      "reason": "The SVG source and visible frames show sample commands, synthetic notes and masked text. Version bumped from 0.7.4 to 0.7.5 only. This covers privacy only."
+    },
+    {
+      "scope": "tree",
+      "kind": "denylist",
+      "path": "memory/README.md",
+      "fingerprint": "12ca17b49af22894",
+      "line": 403,
+      "source_sha256": "a2b0e40f1d37d7bac1e1e915557b1400207e0326fc96e366f589d2f8c84c9b73",
+      "classification": "false-positive",
+      "reason": "Loopback in local connection example. It always addresses the local machine and identifies no particular host."
+    },
+    {
+      "scope": "tree",
+      "kind": "denylist",
+      "path": "memory/README.md",
+      "fingerprint": "12ca17b49af22894",
+      "line": 462,
+      "source_sha256": "a2b0e40f1d37d7bac1e1e915557b1400207e0326fc96e366f589d2f8c84c9b73",
+      "classification": "false-positive",
+      "reason": "Loopback in local connection example. It always addresses the local machine and identifies no particular host."
+    },
+    {
+      "scope": "tree",
+      "kind": "ipv4",
+      "path": "memory/README.md",
+      "fingerprint": "12ca17b49af22894",
+      "line": 403,
+      "source_sha256": "a2b0e40f1d37d7bac1e1e915557b1400207e0326fc96e366f589d2f8c84c9b73",
+      "classification": "false-positive",
+      "reason": "Loopback in local connection example. It always addresses the local machine and identifies no particular host."
+    },
+    {
+      "scope": "tree",
+      "kind": "ipv4",
+      "path": "memory/README.md",
+      "fingerprint": "12ca17b49af22894",
+      "line": 462,
+      "source_sha256": "a2b0e40f1d37d7bac1e1e915557b1400207e0326fc96e366f589d2f8c84c9b73",
+      "classification": "false-positive",
+      "reason": "Loopback in local connection example. It always addresses the local machine and identifies no particular host."
+    },
+    {
+      "scope": "tree",
+      "kind": "ipv6",
+      "path": "memory/coldmemory/ledger.py",
+      "fingerprint": "bac182c2a7d2a65e",
+      "line": 160,
+      "source_sha256": "0769c673a9cea0a8c227a7663c8a08abb03738d7a5ec6ca21e5b20387eeebece",
+      "classification": "false-positive",
+      "reason": "Python slice syntax, not a network address."
+    },
+    {
+      "scope": "tree",
+      "kind": "ipv6",
+      "path": "memory/coldmemory/ledger.py",
+      "fingerprint": "71546855d6279ef7",
+      "line": 518,
+      "source_sha256": "0769c673a9cea0a8c227a7663c8a08abb03738d7a5ec6ca21e5b20387eeebece",
+      "classification": "false-positive",
+      "reason": "Python slice syntax, not a network address."
+    },
+    {
+      "scope": "tree",
+      "kind": "ipv6",
+      "path": "memory/coldmemory/ledger.py",
+      "fingerprint": "71546855d6279ef7",
+      "line": 527,
+      "source_sha256": "0769c673a9cea0a8c227a7663c8a08abb03738d7a5ec6ca21e5b20387eeebece",
+      "classification": "false-positive",
+      "reason": "Python slice syntax, not a network address."
+    },
+    {
+      "scope": "tree",
+      "kind": "denylist",
+      "path": "memory/coldmemory/mcp_server.py",
+      "fingerprint": "12ca17b49af22894",
+      "line": 1,
+      "source_sha256": "86f1f949f679131ec5dce7456815c795274e180f6f9e3370e4c2bc1fed27d70a",
+      "classification": "false-positive",
+      "reason": "Loopback in local server docstring or CLI help text. It always addresses the local machine and identifies no particular host."
+    },
+    {
+      "scope": "tree",
+      "kind": "denylist",
+      "path": "memory/coldmemory/mcp_server.py",
+      "fingerprint": "12ca17b49af22894",
+      "line": 1352,
+      "source_sha256": "86f1f949f679131ec5dce7456815c795274e180f6f9e3370e4c2bc1fed27d70a",
+      "classification": "false-positive",
+      "reason": "Loopback in local server docstring or CLI help text. It always addresses the local machine and identifies no particular host."
+    },
+    {
+      "scope": "tree",
+      "kind": "ipv4",
+      "path": "memory/coldmemory/mcp_server.py",
+      "fingerprint": "12ca17b49af22894",
+      "line": 1352,
+      "source_sha256": "86f1f949f679131ec5dce7456815c795274e180f6f9e3370e4c2bc1fed27d70a",
+      "classification": "false-positive",
+      "reason": "Loopback in local server docstring or CLI help text. It always addresses the local machine and identifies no particular host."
+    },
+    {
+      "scope": "tree",
+      "kind": "home-path",
+      "path": "memory/server.json",
+      "fingerprint": "cf7b4ec918702c87",
+      "line": 44,
+      "source_sha256": "679287c5c36e0634fee5cf5d9135f228a9c83bab058e012f90a3f0704a95acba",
+      "classification": "false-positive",
+      "reason": "Placeholder home in an example or isolated path-handling test. No actual workstation directory is supplied."
+    },
+    {
+      "scope": "tree",
+      "kind": "email",
+      "path": "memory/tests/test_owner_memory_e2e.py",
+      "fingerprint": "cc6d96611cffa9f0",
+      "line": 45,
+      "source_sha256": "4c9f1b68d5dba77b23ae9862dc44d8f32a4f71ad3471e64ef15afdef51a18ce2",
+      "classification": "false-positive",
+      "reason": "Reserved example address in a synthetic test case, not a real person."
+    },
+    {
+      "scope": "tree",
+      "kind": "internal-host",
+      "path": "memory/tests/test_owner_memory_e2e.py",
+      "fingerprint": "81e6c880402cb38f",
+      "line": 163,
+      "source_sha256": "4c9f1b68d5dba77b23ae9862dc44d8f32a4f71ad3471e64ef15afdef51a18ce2",
+      "classification": "false-positive",
+      "reason": "Synthetic rule key in a unit test, not a real machine."
+    },
+    {
+      "scope": "tree",
+      "kind": "internal-host",
+      "path": "memory/tests/test_owner_memory_e2e.py",
+      "fingerprint": "81e6c880402cb38f",
+      "line": 164,
+      "source_sha256": "4c9f1b68d5dba77b23ae9862dc44d8f32a4f71ad3471e64ef15afdef51a18ce2",
+      "classification": "false-positive",
+      "reason": "Synthetic rule key in a unit test, not a real machine."
+    },
+    {
+      "scope": "tree",
+      "kind": "email",
+      "path": "memory/tests/test_owner_memory_e2e.py",
+      "fingerprint": "3de132cd98be7bf2",
+      "line": 216,
+      "source_sha256": "4c9f1b68d5dba77b23ae9862dc44d8f32a4f71ad3471e64ef15afdef51a18ce2",
+      "classification": "false-positive",
+      "reason": "Synthetic SSH Git remote URL in a unit test, not a personal email address."
+    },
+    {
+      "scope": "tree",
+      "kind": "email",
+      "path": "memory/tests/test_owner_memory_e2e.py",
+      "fingerprint": "3de132cd98be7bf2",
+      "line": 262,
+      "source_sha256": "4c9f1b68d5dba77b23ae9862dc44d8f32a4f71ad3471e64ef15afdef51a18ce2",
+      "classification": "false-positive",
+      "reason": "Synthetic SSH Git remote URL in a unit test, not a personal email address."
+    },
+    {
+      "scope": "tree",
+      "kind": "email",
+      "path": "memory/tests/test_owner_memory_e2e.py",
+      "fingerprint": "3de132cd98be7bf2",
+      "line": 423,
+      "source_sha256": "4c9f1b68d5dba77b23ae9862dc44d8f32a4f71ad3471e64ef15afdef51a18ce2",
+      "classification": "false-positive",
+      "reason": "Synthetic SSH Git remote URL in a unit test, not a personal email address."
+    },
+    {
+      "scope": "tree",
+      "kind": "email",
+      "path": "memory/tests/test_owner_memory_e2e.py",
+      "fingerprint": "3de132cd98be7bf2",
+      "line": 426,
+      "source_sha256": "4c9f1b68d5dba77b23ae9862dc44d8f32a4f71ad3471e64ef15afdef51a18ce2",
+      "classification": "false-positive",
+      "reason": "Synthetic SSH Git remote URL in a unit test, not a personal email address."
+    },
+    {
+      "scope": "tree",
+      "kind": "email",
+      "path": "memory/tests/test_owner_memory_e2e.py",
+      "fingerprint": "3de132cd98be7bf2",
+      "line": 485,
+      "source_sha256": "4c9f1b68d5dba77b23ae9862dc44d8f32a4f71ad3471e64ef15afdef51a18ce2",
+      "classification": "false-positive",
+      "reason": "Synthetic SSH Git remote URL in a unit test, not a personal email address."
+    },
+    {
+      "scope": "history",
+      "kind": "manual-review",
+      "path": "docs/assets/coldmemory-demo.svg",
+      "fingerprint": "199b9d0cd0d6ff65",
+      "line": 0,
+      "classification": "false-positive",
+      "reason": "The SVG source and visible frames show sample commands, synthetic notes and masked text. Version bumped from 0.7.4 to 0.7.5 only. This covers privacy only."
+    },
+    {
+      "scope": "history",
+      "kind": "denylist",
+      "path": "memory/README.md",
+      "fingerprint": "12ca17b49af22894",
+      "line": 403,
+      "source_sha256": "a2b0e40f1d37d7bac1e1e915557b1400207e0326fc96e366f589d2f8c84c9b73",
+      "classification": "false-positive",
+      "reason": "Loopback in local connection example. It always addresses the local machine and identifies no particular host."
+    },
+    {
+      "scope": "history",
+      "kind": "denylist",
+      "path": "memory/README.md",
+      "fingerprint": "12ca17b49af22894",
+      "line": 462,
+      "source_sha256": "a2b0e40f1d37d7bac1e1e915557b1400207e0326fc96e366f589d2f8c84c9b73",
+      "classification": "false-positive",
+      "reason": "Loopback in local connection example. It always addresses the local machine and identifies no particular host."
+    },
+    {
+      "scope": "history",
+      "kind": "ipv4",
+      "path": "memory/README.md",
+      "fingerprint": "12ca17b49af22894",
+      "line": 403,
+      "source_sha256": "a2b0e40f1d37d7bac1e1e915557b1400207e0326fc96e366f589d2f8c84c9b73",
+      "classification": "false-positive",
+      "reason": "Loopback in local connection example. It always addresses the local machine and identifies no particular host."
+    },
+    {
+      "scope": "history",
+      "kind": "ipv4",
+      "path": "memory/README.md",
+      "fingerprint": "12ca17b49af22894",
+      "line": 462,
+      "source_sha256": "a2b0e40f1d37d7bac1e1e915557b1400207e0326fc96e366f589d2f8c84c9b73",
+      "classification": "false-positive",
+      "reason": "Loopback in local connection example. It always addresses the local machine and identifies no particular host."
+    },
+    {
+      "scope": "history",
+      "kind": "ipv6",
+      "path": "memory/coldmemory/ledger.py",
+      "fingerprint": "bac182c2a7d2a65e",
+      "line": 160,
+      "source_sha256": "0769c673a9cea0a8c227a7663c8a08abb03738d7a5ec6ca21e5b20387eeebece",
+      "classification": "false-positive",
+      "reason": "Python slice syntax, not a network address."
+    },
+    {
+      "scope": "history",
+      "kind": "ipv6",
+      "path": "memory/coldmemory/ledger.py",
+      "fingerprint": "71546855d6279ef7",
+      "line": 518,
+      "source_sha256": "0769c673a9cea0a8c227a7663c8a08abb03738d7a5ec6ca21e5b20387eeebece",
+      "classification": "false-positive",
+      "reason": "Python slice syntax, not a network address."
+    },
+    {
+      "scope": "history",
+      "kind": "ipv6",
+      "path": "memory/coldmemory/ledger.py",
+      "fingerprint": "71546855d6279ef7",
+      "line": 527,
+      "source_sha256": "0769c673a9cea0a8c227a7663c8a08abb03738d7a5ec6ca21e5b20387eeebece",
+      "classification": "false-positive",
+      "reason": "Python slice syntax, not a network address."
+    },
+    {
+      "scope": "history",
+      "kind": "denylist",
+      "path": "memory/coldmemory/mcp_server.py",
+      "fingerprint": "12ca17b49af22894",
+      "line": 1,
+      "source_sha256": "86f1f949f679131ec5dce7456815c795274e180f6f9e3370e4c2bc1fed27d70a",
+      "classification": "false-positive",
+      "reason": "Loopback in local server docstring or CLI help text. It always addresses the local machine and identifies no particular host."
+    },
+    {
+      "scope": "history",
+      "kind": "denylist",
+      "path": "memory/coldmemory/mcp_server.py",
+      "fingerprint": "12ca17b49af22894",
+      "line": 1352,
+      "source_sha256": "86f1f949f679131ec5dce7456815c795274e180f6f9e3370e4c2bc1fed27d70a",
+      "classification": "false-positive",
+      "reason": "Loopback in local server docstring or CLI help text. It always addresses the local machine and identifies no particular host."
+    },
+    {
+      "scope": "history",
+      "kind": "ipv4",
+      "path": "memory/coldmemory/mcp_server.py",
+      "fingerprint": "12ca17b49af22894",
+      "line": 1352,
+      "source_sha256": "86f1f949f679131ec5dce7456815c795274e180f6f9e3370e4c2bc1fed27d70a",
+      "classification": "false-positive",
+      "reason": "Loopback in local server docstring or CLI help text. It always addresses the local machine and identifies no particular host."
+    },
+    {
+      "scope": "history",
+      "kind": "home-path",
+      "path": "memory/server.json",
+      "fingerprint": "cf7b4ec918702c87",
+      "line": 44,
+      "source_sha256": "679287c5c36e0634fee5cf5d9135f228a9c83bab058e012f90a3f0704a95acba",
+      "classification": "false-positive",
+      "reason": "Placeholder home in an example or isolated path-handling test. No actual workstation directory is supplied."
+    },
+    {
+      "scope": "history",
+      "kind": "email",
+      "path": "memory/tests/test_owner_memory_e2e.py",
+      "fingerprint": "cc6d96611cffa9f0",
+      "line": 45,
+      "source_sha256": "4c9f1b68d5dba77b23ae9862dc44d8f32a4f71ad3471e64ef15afdef51a18ce2",
+      "classification": "false-positive",
+      "reason": "Reserved example address in a synthetic test case, not a real person."
+    },
+    {
+      "scope": "history",
+      "kind": "internal-host",
+      "path": "memory/tests/test_owner_memory_e2e.py",
+      "fingerprint": "81e6c880402cb38f",
+      "line": 163,
+      "source_sha256": "4c9f1b68d5dba77b23ae9862dc44d8f32a4f71ad3471e64ef15afdef51a18ce2",
+      "classification": "false-positive",
+      "reason": "Synthetic rule key in a unit test, not a real machine."
+    },
+    {
+      "scope": "history",
+      "kind": "internal-host",
+      "path": "memory/tests/test_owner_memory_e2e.py",
+      "fingerprint": "81e6c880402cb38f",
+      "line": 164,
+      "source_sha256": "4c9f1b68d5dba77b23ae9862dc44d8f32a4f71ad3471e64ef15afdef51a18ce2",
+      "classification": "false-positive",
+      "reason": "Synthetic rule key in a unit test, not a real machine."
+    },
+    {
+      "scope": "history",
+      "kind": "email",
+      "path": "memory/tests/test_owner_memory_e2e.py",
+      "fingerprint": "3de132cd98be7bf2",
+      "line": 216,
+      "source_sha256": "4c9f1b68d5dba77b23ae9862dc44d8f32a4f71ad3471e64ef15afdef51a18ce2",
+      "classification": "false-positive",
+      "reason": "Synthetic SSH Git remote URL in a unit test, not a personal email address."
+    },
+    {
+      "scope": "history",
+      "kind": "email",
+      "path": "memory/tests/test_owner_memory_e2e.py",
+      "fingerprint": "3de132cd98be7bf2",
+      "line": 262,
+      "source_sha256": "4c9f1b68d5dba77b23ae9862dc44d8f32a4f71ad3471e64ef15afdef51a18ce2",
+      "classification": "false-positive",
+      "reason": "Synthetic SSH Git remote URL in a unit test, not a personal email address."
+    },
+    {
+      "scope": "history",
+      "kind": "email",
+      "path": "memory/tests/test_owner_memory_e2e.py",
+      "fingerprint": "3de132cd98be7bf2",
+      "line": 423,
+      "source_sha256": "4c9f1b68d5dba77b23ae9862dc44d8f32a4f71ad3471e64ef15afdef51a18ce2",
+      "classification": "false-positive",
+      "reason": "Synthetic SSH Git remote URL in a unit test, not a personal email address."
+    },
+    {
+      "scope": "history",
+      "kind": "email",
+      "path": "memory/tests/test_owner_memory_e2e.py",
+      "fingerprint": "3de132cd98be7bf2",
+      "line": 426,
+      "source_sha256": "4c9f1b68d5dba77b23ae9862dc44d8f32a4f71ad3471e64ef15afdef51a18ce2",
+      "classification": "false-positive",
+      "reason": "Synthetic SSH Git remote URL in a unit test, not a personal email address."
+    },
+    {
+      "scope": "history",
+      "kind": "email",
+      "path": "memory/tests/test_owner_memory_e2e.py",
+      "fingerprint": "3de132cd98be7bf2",
+      "line": 485,
+      "source_sha256": "4c9f1b68d5dba77b23ae9862dc44d8f32a4f71ad3471e64ef15afdef51a18ce2",
+      "classification": "false-positive",
+      "reason": "Synthetic SSH Git remote URL in a unit test, not a personal email address."
+    },
+    {
+      "scope": "history",
+      "kind": "denylist",
+      "path": "memory/README.md",
+      "fingerprint": "12ca17b49af22894",
+      "line": 403,
+      "source_sha256": "a99d09283ff2b14c02e23d93958894c25919206833f9c7c34afbf53f64da8811",
+      "classification": "false-positive",
+      "reason": "Loopback in local connection example. It always addresses the local machine and identifies no particular host."
+    },
+    {
+      "scope": "history",
+      "kind": "denylist",
+      "path": "memory/README.md",
+      "fingerprint": "12ca17b49af22894",
+      "line": 462,
+      "source_sha256": "a99d09283ff2b14c02e23d93958894c25919206833f9c7c34afbf53f64da8811",
+      "classification": "false-positive",
+      "reason": "Loopback in local connection example. It always addresses the local machine and identifies no particular host."
+    },
+    {
+      "scope": "history",
+      "kind": "ipv4",
+      "path": "memory/README.md",
+      "fingerprint": "12ca17b49af22894",
+      "line": 403,
+      "source_sha256": "a99d09283ff2b14c02e23d93958894c25919206833f9c7c34afbf53f64da8811",
+      "classification": "false-positive",
+      "reason": "Loopback in local connection example. It always addresses the local machine and identifies no particular host."
+    },
+    {
+      "scope": "history",
+      "kind": "ipv4",
+      "path": "memory/README.md",
+      "fingerprint": "12ca17b49af22894",
+      "line": 462,
+      "source_sha256": "a99d09283ff2b14c02e23d93958894c25919206833f9c7c34afbf53f64da8811",
+      "classification": "false-positive",
+      "reason": "Loopback in local connection example. It always addresses the local machine and identifies no particular host."
+    },
+    {
+      "scope": "verification",
+      "kind": "dependency-license-review",
+      "path": "@dependency/coldmemory",
+      "fingerprint": "3caea01209a78437",
+      "reason": "ColdMemory 0.7.5 declares Apache-2.0. LICENSE and NOTICE match the reviewed 0.7.4 release byte for byte."
     }
   ],
   "quickstart": [

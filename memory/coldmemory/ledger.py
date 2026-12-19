@@ -732,12 +732,18 @@ def main(argv=None):
                           "key changes later")
     sub = command("decisions", "decisions in force, newest first", aliases=("list",), default_store_ok=True)
     sub.add_argument("--as-of", metavar="TIME", help="the decisions in force at this ISO-8601 time instead of now")
-    command("forget", "delete a decision (same as rm)", "key")
+    command("forget", "delete a decision (same as rm)", "key", default_store_ok=True)
     command("history", "superseded decisions for a key", "key")
     sub = command("tail", "copy new owner turns from transcripts, for clients without a hook")
     sub.add_argument("--every", type=float, default=0, help="keep polling every N seconds")
     sub.add_argument("root", nargs="*", type=Path, help="default: ~/.claude/projects and ~/.codex/sessions")
     args = parser.parse_args(argv)
+    if args.command == "forget":
+        from .active_store import configured_store
+        if args.store is None:
+            args.store = configured_store()
+        if not args.store:
+            parser.error("no active store configured for forget; use --store or run coldmemory init first")
     from .rbac import AccessDeniedError, role_stack
     try:
         if args.command in ("decide", "control"):

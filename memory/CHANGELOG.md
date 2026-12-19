@@ -1,0 +1,11 @@
+# ColdMemory release notes
+
+## 0.7.5
+
+In our simulated week, 0.7.4 gave an honest “not recorded” on only 2 of 11 questions with no current answer. It quoted the question itself seven times. Twice it returned history without making clear that the rule had been withdrawn.
+
+- Search skips a matching question captured without a reply. A saved question can still be found by topic.
+- A quoted decision with a key but no current rule for that key is marked as history. Starting another session checks cached decisions against the current ones.
+- `coldmemory forget KEY` uses the same saved store as `decide` and `decisions`. You can still choose a store with `--store`. Withdrawing a decision keeps its history.
+
+If a search misses an answer, try the original wording or check the source file. To return to the previous version in your existing virtual environment, run `python -m pip install coldmemory==0.7.4`.

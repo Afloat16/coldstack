@@ -19,7 +19,7 @@ If you don’t have uv, follow the Python install steps below and run `coldmemor
 <details>
 <summary>What the server reads and what the benchmarks measured</summary>
 
-**ColdMemory (`v0.7.4`)** turns plain Markdown notes and git repos into a verified MCP memory layer for Claude Code, Claude Desktop, Cursor, Windsurf, OpenCode, Codex, OpenBot, Hermes, and Grok CLI. Disk search checks cited lines against live files (`file:line`). A weak match may miss the answer. The Keyed Decision Ledger keeps the current decision for each key. A `public` server process never opens `private` bundle content files. It reads revision pointers and manifests, which may include source paths, to select bundles. Give each client a separate store and use separate OS accounts for an OS-level boundary.
+**ColdMemory (`v0.7.5`)** turns plain Markdown notes and git repos into a verified MCP memory layer for Claude Code, Claude Desktop, Cursor, Windsurf, OpenCode, Codex, OpenBot, Hermes, and Grok CLI. Disk search checks cited lines against live files (`file:line`). A weak match may miss the answer. The Keyed Decision Ledger keeps the current decision for each key. A `public` server process never opens `private` bundle content files. It reads revision pointers and manifests, which may include source paths, to select bundles. Give each client a separate store and use separate OS accounts for an OS-level boundary.
 
 ColdMemory uses the Python standard library and makes no model calls at ingest. Clients, readers and judges may charge separately. The five default MCP tools used 536 tokens in a compact JSON array. ColdCartridge loads signed `.cold` bundles and requires `cryptography`.
 
