@@ -14,6 +14,7 @@ import unicodedata
 from pathlib import Path
 
 from . import live_cards
+from .limits import SAFETY_MS
 from .push import tokens
 
 STOPWORDS = frozenset((
@@ -193,13 +194,22 @@ def warm_reader(archive_path, timeout_ms=None):
         _READERS_LOCK.release()
 
 
-def wake_archived_cards(archive_path, prompt, *, exclude_sids=(), limit=2, deadline_ms=50.0, stat_cache=None,
-                        allowed_scopes=None):
+def wake_archived_cards(archive_path, prompt, *, exclude_sids=(), limit=2, deadline_ms=SAFETY_MS, stat_cache=None,
+                        allowed_scopes=None, late=None):
     """Return up to limit full stream cards from the archive, with spans re-verified on disk.
 
-    Exact stream-name matches are always considered. Nothing is returned after the deadline.
+    Exact stream-name matches are always considered. Nothing is returned after the deadline; a list passed as late
+    then gets an entry.
     """
     end = time.monotonic() + max(0.0, deadline_ms) / 1000
+    try:
+        return _wake(archive_path, prompt, exclude_sids, limit, end, stat_cache, allowed_scopes)
+    finally:
+        if late is not None and time.monotonic() >= end:
+            late.append('archive')
+
+
+def _wake(archive_path, prompt, exclude_sids, limit, end, stat_cache, allowed_scopes):
     terms = query_terms(prompt)
     path = Path(archive_path)
     if not terms or limit <= 0 or not path.is_file() or time.monotonic() >= end:

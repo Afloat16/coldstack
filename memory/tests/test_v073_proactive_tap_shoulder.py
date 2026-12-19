@@ -1,9 +1,11 @@
 import json
 import re
 import statistics
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 
+import speed
 import pytest
 
 from coldmemory import cartridge_spec as spec
@@ -207,25 +209,26 @@ def test_warm_watcher_whispers_from_client_context_and_stays_fast(store):
     assert 'conflict-judge-verdict.md:1]' in '\n'.join(whisper_of(packet)), packet
     check_packet(packet, 480)
     print(f'\nwarm hook with whisper: first={timings[0]:.1f} ms p50={statistics.median(timings[1:]):.2f} ms')
-    assert statistics.median(timings[1:]) < 60, timings
+    speed.record('warm hook with whisper p50', statistics.median(timings[1:]))
 
 
-def test_delayed_whisper_keeps_socket_card_fast_and_skips_suppressed_turns(store):
-    from coldmemory import card_router
+def test_slow_whisper_is_waited_for_a_stuck_one_is_reported_and_suppressed_turns_skip_it(store):
+    from coldmemory import card_router, limits
     store['rules']({'plain-english': RULES['plain-english']})
     watcher = watch_socket.WatchSocket(str(store['root']))
-    calls = []
-    watcher.whisper = lambda prompt, context: (calls.append((prompt, context)) or time.sleep(0.15) or HEADER + '\n- late')
+    release = threading.Event()
+    watcher.whisper = lambda prompt, context: time.sleep(0.15) or HEADER + '\n- slow note'
     watcher.start()
     try:
         req = dict(prompt=FOLLOW_UP, context=TALK, turn_kind='turn', max_tokens=480)
-        started = time.perf_counter()
-        packet = watch_socket.query_watch_socket(str(store['root']), req, timeout_ms=100.0)
-        elapsed_ms = (time.perf_counter() - started) * 1000
+        slow = watch_socket.query_watch_socket(str(store['root']), req, timeout_ms=20000)
+        watcher.whisper = lambda prompt, context: release.wait(60) and ''
+        stuck = watch_socket.query_watch_socket(str(store['root']), dict(req, deadline_ms=2000), timeout_ms=20000)
     finally:
+        release.set()
         watcher.close()
-    assert packet and 'plain-english' in packet and HEADER not in packet, packet
-    assert elapsed_ms < 100.0, elapsed_ms
+    assert slow and 'plain-english' in slow and '- slow note' in slow and limits.NOTICE not in slow, slow
+    assert stuck and 'plain-english' in stuck and HEADER not in stuck and stuck.startswith(limits.NOTICE), stuck
 
     stub = object.__new__(watch_socket.WatchSocket)
     stub.refresh = card_router.empty_snapshot
@@ -241,6 +244,5 @@ def test_delayed_whisper_keeps_socket_card_fast_and_skips_suppressed_turns(store
         stub.route(dict(suppressed))
     assert stub_calls == [], stub_calls
 
-    started = time.perf_counter()
-    stub.route(dict(prompt=FOLLOW_UP, context=TALK, turn_kind='turn', max_tokens=480, deadline_ms=1))
-    assert (time.perf_counter() - started) * 1000 < 100.0
+    packet = stub.route(dict(prompt=FOLLOW_UP, context=TALK, turn_kind='turn', max_tokens=480, deadline_ms=1))
+    assert packet == limits.NOTICE

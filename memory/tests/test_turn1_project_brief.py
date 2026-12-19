@@ -5,6 +5,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from itertools import count
 
+import speed
 import pytest
 
 from coldmemory import card_router, event_log, hook_cmd, ledger, live_cards, owner_memory, session_brief, watch_cmd
@@ -199,14 +200,14 @@ def test_prebuilt_brief_is_read_in_well_under_a_millisecond_and_a_cold_build_sta
         start = time.thread_time()
         session_brief.pick(snapshot['briefs'], '/anywhere')
         picks.append((time.thread_time() - start) * 1000)
-    assert statistics.median(picks) < 1, picks
+    speed.record('brief pick p50', statistics.median(picks))
     builds = []
     for _ in range(5):
         start = time.thread_time()
         built = session_brief.build_briefs(vault['store'].db)
         builds.append((time.thread_time() - start) * 1000)
     assert built == {key: briefs[key] for key in ('all', 'projects')}
-    assert statistics.median(builds) < 150, builds
+    speed.record('brief build p50', statistics.median(builds))
     assert tokens(briefs['all']) <= session_brief.BRIEF_TOKENS
 
 

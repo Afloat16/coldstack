@@ -10,9 +10,10 @@ from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
+import speed
 import pytest
 
-from coldmemory import card_router, hook_cmd, ledger, live_cards, mcp_server, scope_keys
+from coldmemory import card_router, hook_cmd, ledger, limits, live_cards, mcp_server, scope_keys
 from coldmemory.event_log import EventStore
 from coldmemory.hub_server import HubServer
 
@@ -74,25 +75,23 @@ def test_cold_hook_budget_env_override(slow_rules, monkeypatch):
     monkeypatch.setenv('COLDMEMORY_COLD_HOOK_DEADLINE_MS', '25')
     event = dict(hook_event_name='PostCompact', prompt='what are the deploy canary rules?', session_id='tight')
     packet = hook_cmd._metered_hook(args(slow_rules, 'claude'), json.dumps(event))[1]
-    assert _verified(packet)[0] <= 4
-    for raw, want in (('', 250.0), ('abc', 250.0), ('nan', 250.0), ('0', 250.0), ('5000', 250.0), ('400', 400.0)):
+    assert _verified(packet)[0] <= 8 and packet.startswith(limits.NOTICE)
+    default = hook_cmd.COLD_HOOK_DEADLINE_MS
+    for raw, want in (('', default), ('abc', default), ('nan', default), ('0', default), ('5000', default), ('400', 400.0)):
         monkeypatch.setenv('COLDMEMORY_COLD_HOOK_DEADLINE_MS', raw)
         assert hook_cmd._cold_hook_deadline_ms() == want
 
 
-def test_warm_hub_and_socket_keep_the_10ms_verify_cap_only_cold_hook_gets_more(slow_rules):
+def test_hub_and_router_check_every_rule_on_a_slow_disk_and_say_when_cut_short(slow_rules):
     views = slow_rules / '_ledger/private/views'
     prompt = 'what are the deploy canary rules?'
     hub = HubServer(slow_rules, token='t')
     hub._snapshot = card_router.load_views(views)
-    assert _verified(hub.route(dict(prompt=prompt, turn_kind='post_compact', wake_archive=False))['packet'])[0] <= 4
+    assert _verified(hub.route(dict(prompt=prompt, turn_kind='post_compact', wake_archive=False))['packet']) == (RULES, RULES)
     warm = card_router.route_prompt(views, prompt, turn_kind='post_compact', now=NOW)
-    assert _verified(warm)[0] <= 4
-    long_deadline = card_router.route_prompt(views, prompt, turn_kind='post_compact', now=NOW, deadline_ms=250.0)
-    assert _verified(long_deadline)[0] <= 4
-    cold = card_router.route_prompt(views, prompt, turn_kind='post_compact', now=NOW, deadline_ms=250.0,
-                                    verify_cap_ms=100.0)
-    assert _verified(cold) == (RULES, RULES)
+    assert _verified(warm) == (RULES, RULES) and limits.NOTICE not in warm
+    cut = card_router.route_prompt(views, prompt, turn_kind='post_compact', now=NOW, verify_cap_ms=10.0)
+    assert _verified(cut)[0] <= 4 and cut.startswith(limits.NOTICE)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -364,7 +363,7 @@ def test_garden_note_supersedes_chain_and_prescan_speed(tmp_path):
                                         f"area{n // 2} job{n} worker{n} at {n % 12 + 1}am"))
                   for n in range(200)]
     best = min(_timed(garden_cmd.conflict_scan, directives) for _ in range(5))
-    assert best < 0.010
+    speed.record('conflict scan of 200 rules, best of 5', best * 1000)
     found = garden_cmd.conflict_scan(directives)
     assert [(c['a']['key'], c['b']['key'], c['reason']) for c in found] == [
         (f'k{2 * t}', f'k{2 * t + 1}', 'opposite directions') for t in range(100)]

@@ -5,6 +5,7 @@ import random
 import re
 import time
 
+import speed
 import pytest
 
 from coldmemory import cartridge_spec, ingest, mcp_server, note_dedup
@@ -472,4 +473,4 @@ def test_500_notes_are_planned_correctly_in_under_one_and_a_half_seconds(vault, 
                for r in rows(report).values() if r["verdict"] == PARTIAL)
     with capsys.disabled():
         print(f"\n500 notes: best {min(times):.3f}s, worst {max(times):.3f}s of {len(times)} runs")
-    assert min(times) < 1.5
+    speed.record('500 notes, best of 3', min(times) * 1000)

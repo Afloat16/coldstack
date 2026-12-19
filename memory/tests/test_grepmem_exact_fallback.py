@@ -209,7 +209,7 @@ def test_one_slow_regex_match_is_stopped_at_the_budget(store, tmp_path, monkeypa
     try:
         started = time.monotonic()
         found = coldmemory.grep("a*a*a*a*b", store=store, regex=True)
-        assert time.monotonic() - started < 5 and found["timed_out"] is True and found["truncated"] is True
+        assert time.monotonic() - started < 20 and found["timed_out"] is True and found["truncated"] is True
         assert signal.getsignal(signal.SIGALRM) is not grep_cmd._out_of_time
         assert 50 < signal.getitimer(signal.ITIMER_REAL)[0] <= 60
     finally:

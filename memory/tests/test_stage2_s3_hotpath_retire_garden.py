@@ -8,6 +8,7 @@ from collections import Counter
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
+import speed
 import pytest
 
 from coldmemory import card_router, garden_cmd, live_cards, missed_hunt, rule_ops
@@ -138,7 +139,9 @@ def test_links_query_verifies_each_card_at_most_once(tmp_path, monkeypatch):
     first = time.perf_counter() - start
     best = min(_timed(lambda: card_router.route_snapshot(snapshot, 'Which papers did I share for essays?', now=NOW))
                for _ in range(10))
-    assert live_cards._SPAN_CACHE and first < 0.1 and best < 0.1
+    assert live_cards._SPAN_CACHE
+    speed.record('first link route', first * 1000)
+    speed.record('warm link route', best * 1000)
 
 
 def _timed(call):
@@ -255,7 +258,7 @@ def test_missed_hunt_learns_recalls_and_fails_closed(tmp_path):
     assert missed_hunt.lookup_missed_hunts(store_root, 'private', 'favorite pizza toppings') == []
     best = min(_timed(lambda: missed_hunt.lookup_missed_hunts(store_root, 'private', 'release checklist'))
                for _ in range(20))
-    assert best < 0.1
+    speed.record('missed note lookup, best of 20', best * 1000)
 
     link = notes / 'link.md'
     link.symlink_to(target)

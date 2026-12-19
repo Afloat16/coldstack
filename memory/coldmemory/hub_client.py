@@ -18,6 +18,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .hook_cmd import CLEAN_SLATE_PREFIX
+from .limits import NOTICE, SAFETY_MS
 from .push import tokens
 
 ROUTE_CACHE = 'hub_route_cache.json'
@@ -85,7 +86,7 @@ class HubClient:
         except http.client.HTTPException as error:
             raise OSError('hub connection failed: ' + type(error).__name__) from None
 
-    def route(self, prompt, *, cwd=None, turn_kind='turn', max_tokens=480, timeout_ms=250, clean_slate=False):
+    def route(self, prompt, *, cwd=None, turn_kind='turn', max_tokens=480, timeout_ms=SAFETY_MS, clean_slate=False):
         try:
             max_tokens = int(max_tokens)
         except (TypeError, ValueError, OverflowError):
@@ -95,7 +96,7 @@ class HubClient:
                     wake_archive=True)
         try:
             result = self._request('POST', '/v1/route', body, timeout_ms)
-            if not clean_slate:
+            if not clean_slate and NOTICE not in result.get('packet', '') and not result.get('notice'):
                 with self._lock:
                     _atomic(self.cache_dir / ROUTE_CACHE, json.dumps(result))
             return dict(result, source='hub')
@@ -103,8 +104,8 @@ class HubClient:
             if error.status in AUTH_ERRORS:
                 return dict(packet='', tokens=0, woken_sids=[], source='auth_error', status=error.status, online=True)
             return self._offline(max_tokens, clean_slate)
-        except (OSError, ValueError):
-            return self._offline(max_tokens, clean_slate)
+        except (OSError, ValueError) as error:
+            return dict(self._offline(max_tokens, clean_slate), **self._notice(error))
 
     def _offline(self, max_tokens, clean_slate):
         if clean_slate:
@@ -147,44 +148,58 @@ class HubClient:
         return self._request('POST', '/v1/events', dict(device_id=batch['device_id'], events=batch['events']),
                              timeout_ms)
 
-    def send_events(self, events, *, timeout_ms=500):
+    def send_events(self, events, *, timeout_ms=SAFETY_MS):
         batch = self._batch(list(events))
         try:
             return dict(self._post(batch, timeout_ms), online=True)
-        except (OSError, ValueError):
+        except (OSError, ValueError) as error:
             with self._outbox_lock():
                 queued = self._queued()
                 if all(old['batch_id'] != batch['batch_id'] for old in queued):
                     self._write_outbox(queued + [batch])
-            return dict(queued=len(batch['events']), online=False)
+            return dict(queued=len(batch['events']), online=False, **self._notice(error))
 
-    def flush_outbox(self, *, timeout_ms=1000):
+    @staticmethod
+    def _notice(error):
+        timed_out = isinstance(error, TimeoutError) or isinstance(getattr(error, 'reason', None), TimeoutError)
+        return dict(notice=NOTICE) if timed_out else {}
+
+    def flush_outbox(self, *, timeout_ms=SAFETY_MS):
         flushed = added = 0
-        rejected = []
-        with self._outbox_lock():
-            queued = self._queued()
-            while queued:
-                try:
-                    result = self._post(queued[0], timeout_ms)
-                except (OSError, ValueError):
-                    break
-                except HubRejected as error:
-                    rejected.append(self._reject(queued[0], error))
-                    result = None
-                queued = queued[1:]
-                self._write_outbox(queued)
-                if result is not None:
-                    flushed += 1
-                    added += result.get('added', 0)
-        return dict(flushed=flushed, added=added, remaining=len(queued), rejected=rejected)
+        rejected, notice = [], {}
+        while True:
+            with self._outbox_lock():
+                queued = self._queued()
+            if not queued:
+                break
+            batch, result, refusal = queued[0], {}, None
+            try:
+                result = self._post(batch, timeout_ms)
+            except (OSError, ValueError) as error:
+                notice = self._notice(error)
+                break
+            except HubRejected as error:
+                refusal = error
+            with self._outbox_lock():
+                queued = self._queued()
+                rest = [old for old in queued if old['batch_id'] != batch['batch_id']]
+                if len(rest) == len(queued):
+                    continue
+                if refusal:
+                    rejected.append(self._reject(batch, refusal))
+                self._write_outbox(rest)
+            if not refusal:
+                flushed += 1
+                added += result.get('added', 0)
+        return dict(flushed=flushed, added=added, remaining=len(queued), rejected=rejected, **notice)
 
-    def sync_since(self, cursor=0, *, limit=200, timeout_ms=500):
+    def sync_since(self, cursor=0, *, limit=200, timeout_ms=SAFETY_MS):
         """Return one page of events after cursor plus next_cursor; call again with next_cursor until events is empty."""
         try:
             return dict(self._request('GET', '/v1/sync?since=%d&limit=%d' % (int(cursor), int(limit)), None,
                                       timeout_ms), online=True)
-        except (OSError, ValueError):
-            return dict(events=[], next_cursor=cursor, online=False)
+        except (OSError, ValueError) as error:
+            return dict(events=[], next_cursor=cursor, online=False, **self._notice(error))
 
-    def health(self, *, timeout_ms=500):
+    def health(self, *, timeout_ms=SAFETY_MS):
         return self._request('GET', '/v1/health', None, timeout_ms)

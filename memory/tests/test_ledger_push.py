@@ -9,9 +9,10 @@ import time
 import types
 from pathlib import Path
 
+import speed
 import pytest
 
-from coldmemory import hooks_snippet, ledger, push
+from coldmemory import hooks_snippet, ledger, limits, push
 from coldmemory.cartridge_spec import compile_bundle
 from coldmemory.citations import parse_citations
 from coldmemory.ingest import parse_source
@@ -171,14 +172,15 @@ def test_push_hooks_answer_claude_code_events_with_hook_json(store, book, tmp_pa
         times.append(took)
     assert "tweet local inference 4" in (book / "turns.jsonl").read_text()
     print(f"hook CPU time per process: {[round(t * 1000) for t in times]} ms")
-    assert sorted(times)[2] < 1.0
+    speed.record('hook process p50', sorted(times)[2] * 1000)
     slow, _ = hook(command.replace("coldmemory.push", "coldmemory.push --deadline 0.000001"),
                    {"hook_event_name": "SessionStart", "source": "compact", "session_id": "late"}, env)
-    assert slow.returncode == 0 and slow.stdout == ""
+    assert slow.returncode == 0 and json.loads(slow.stdout)["hookSpecificOutput"]["additionalContext"] == limits.NOTICE
     late, _ = hook(command.replace("coldmemory.push", "coldmemory.push --deadline 0.000001"),
                    {"hook_event_name": "UserPromptSubmit", "session_id": "late", "prompt": "recorded before the deadline"},
                    env)
-    assert late.returncode == 0 and late.stdout == "" and "recorded before the deadline" in (book / "turns.jsonl").read_text()
+    assert json.loads(late.stdout)["hookSpecificOutput"]["additionalContext"] == limits.NOTICE
+    assert late.returncode == 0 and "recorded before the deadline" in (book / "turns.jsonl").read_text()
     signed = command.replace(" --local-unsigned", "")
     assert signed != command
     denied, _ = hook(signed, {"hook_event_name": "UserPromptSubmit", "session_id": "h", "prompt": "secret plan"},
@@ -186,7 +188,7 @@ def test_push_hooks_answer_claude_code_events_with_hook_json(store, book, tmp_pa
     assert denied.stdout == "" and "secret plan" not in (book / "turns.jsonl").read_text()
 
 
-def test_an_expired_deadline_prints_nothing_even_when_the_timer_never_fires(store, book, monkeypatch, capsys):
+def test_an_expired_deadline_prints_only_the_notice_even_when_the_timer_never_fires(store, book, monkeypatch, capsys):
     import io
 
     ledger.decide(book, "model-routing", NEW_RULE)
@@ -204,14 +206,18 @@ def test_an_expired_deadline_prints_nothing_even_when_the_timer_never_fires(stor
         push.main(["--store", str(store), "--local-unsigned", "--deadline", deadline])
         return capsys.readouterr().out
 
+    def notice(event):
+        return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": limits.NOTICE}}
+
     start = {"hook_event_name": "SessionStart", "source": "startup", "session_id": "fast-cpu"}
-    assert run("0.001", start) == ""
-    assert run("0", {**start, "source": "compact"}) == ""
+    assert json.loads(run("0.001", start)) == notice("SessionStart")
+    assert json.loads(run("0", {**start, "source": "compact"})) == notice("SessionStart")
     prompt = {"hook_event_name": "UserPromptSubmit", "session_id": "fast-cpu", "prompt": "kept past the deadline"}
-    assert run("0", prompt) == "" and "kept past the deadline" in (book / "turns.jsonl").read_text()
+    assert json.loads(run("0", prompt)) == notice("UserPromptSubmit")
+    assert "kept past the deadline" in (book / "turns.jsonl").read_text()
     assert NEW_RULE in json.loads(run("30", start))["hookSpecificOutput"]["additionalContext"]
     compact = {"hook_event_name": "PreCompact", "session_id": "fast-cpu"}
-    assert run("0.001", compact) == ""
+    assert json.loads(run("0.001", compact)) == {"systemMessage": limits.NOTICE}
     assert "1 decisions" in json.loads(run("30", compact))["systemMessage"]
 
 

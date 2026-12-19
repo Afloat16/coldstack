@@ -197,7 +197,7 @@ def test_signals_stop_an_idle_watcher_cleanly(tmp_path, watch, backend, number):
     watcher = watch(store, backend, interval=30).ready()
     started = time.monotonic()
     assert watcher.stop(number) == 0
-    assert time.monotonic() - started < 5
+    assert time.monotonic() - started < 20
     assert watch_runtime.read_status(store)["state"] == "stopped"
     assert not watch_runtime.is_running(store)
 

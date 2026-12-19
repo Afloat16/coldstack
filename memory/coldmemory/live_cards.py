@@ -23,6 +23,8 @@ from functools import lru_cache
 from . import claim_admission, ledger, owner_memory
 from .owner_memory import OWNER_INDEX, OWNER_MORE as OWNER_MORE, owner_card_text as owner_card_text
 from .event_log import ProvenanceTier, verify_t0_claim
+from .limits import SAFETY_MS
+LATE = 'verification deadline'
 RULE_KINDS = {'rule', 'standing_rule', 'decision'}
 OWNER_CARD = 'owner-card-global.json'
 OWNER_ALL = 'owner-rules-all.json'
@@ -651,7 +653,7 @@ def _span_bytes(source_path, span, deadline=None, stat_cache=None):
         source.seek(span['byte_lo'])
         while remaining > 0:
             if deadline is not None and time.monotonic() >= deadline:
-                raise ValueError('verification deadline')
+                raise ValueError(LATE)
             chunk = source.read(min(65536, remaining))
             if not chunk:
                 raise ValueError('short span')
@@ -933,27 +935,43 @@ def _checked_path(source_path, roots):
     return path if any(path.is_relative_to(root) for root in roots) else None
 
 
-def verify_card_spans(card, allowed_roots=None, deadline_ms=10.0, now=None, stat_cache=None):
-    """Fail closed on missing, changed, outside-root or unverified spans."""
+def _when(item):
+    """The item's time for choosing what to check first; a missing or unreadable one counts as the oldest."""
+    try:
+        return _date(item.get('timestamp'))
+    except (ValueError, TypeError, AttributeError, OverflowError):
+        return _date(None)
+
+
+def verify_card_spans(card, allowed_roots=None, deadline_ms=SAFETY_MS, now=None, stat_cache=None):
+    """Fail closed on missing, changed, outside-root or unverified spans. The newest are checked first, so running out
+    of time costs the oldest; the returned spans keep the card's order. Running out of time also sets 'late'."""
     result = dict(card)
     deadline = time.monotonic() + deadline_ms / 1000
     roots = [Path(root).resolve() for root in allowed_roots] if allowed_roots is not None else None
-    verified, invalid = [], []
-    for span in card.get('spans', []):
+    spans = card.get('spans', [])
+    stamps = {item['eid']: _when(item) for slot in ('slot_a', 'slot_b') for item in card.get(slot, [])}
+    reasons = {}
+    for index in sorted(range(len(spans)), key=lambda i: stamps.get(spans[i]['eid'], _date(None)), reverse=True):
+        span = spans[index]
         try:
             path = _checked_path(span['source_path'], roots)
             if path is None:
                 raise ValueError('outside allowed roots')
             if time.monotonic() >= deadline:
-                raise ValueError('verification deadline')
+                raise ValueError(LATE)
             if span['byte_hi'] < span['byte_lo']:
                 raise ValueError('invalid span range')
             if _span_bytes(path, span, deadline, stat_cache) is None:
                 raise ValueError('changed span')
-            verified.append(span)
         except (OSError, ValueError) as error:
-            invalid.append(dict(span, reason=str(error)))
+            reasons[index] = str(error)
+    verified = [span for index, span in enumerate(spans) if index not in reasons]
+    invalid = [dict(span, reason=reasons[index]) for index, span in enumerate(spans) if index in reasons]
     result.update(spans=verified, invalid_spans=invalid)
+    result.pop('late', None)
+    if LATE in reasons.values():
+        result['late'] = True
     invalid_eids = {span['eid'] for span in invalid}
     result['slot_a'] = [item for item in card.get('slot_a', []) if item['eid'] not in invalid_eids]
     result['slot_b'] = []
@@ -962,7 +980,10 @@ def verify_card_spans(card, allowed_roots=None, deadline_ms=10.0, now=None, stat
             continue
         if item.get('kind') == 'probe' and item.get('path'):
             path = _checked_path(item['path'], roots)
-            if time.monotonic() >= deadline or path is None or not _exists(path, str(item['path']), stat_cache):
+            if time.monotonic() >= deadline:
+                result['late'] = True
+                continue
+            if path is None or not _exists(path, str(item['path']), stat_cache):
                 continue
         result['slot_b'].append(item)
     age = int((_date(now or datetime.now(timezone.utc)) - _date(card['updated_at'])).total_seconds() // 60)

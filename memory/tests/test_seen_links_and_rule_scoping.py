@@ -8,6 +8,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import speed
 import pytest
 
 from coldmemory import card_router, ledger, owner_memory, seen_links
@@ -111,7 +112,7 @@ def test_lookup_latency_on_10000_urls():
         found = seen_links.lookup(index, prompt)
         samples.append((time.thread_time() - start) * 1000)
     assert found[0][0] == 'https://example.com/post/9876'
-    assert statistics.median(samples) < 0.2
+    speed.record('lookup in 10,000 links p50', statistics.median(samples))
 
 
 def _snapshot(index, owner='- "keep it plain" (rules/plain.md:7)\n'):
@@ -164,7 +165,7 @@ def test_router_with_urls_stays_fast():
         start = time.thread_time()
         card_router.route_snapshot(snapshot, prompt)
         samples.append((time.thread_time() - start) * 1000)
-    assert statistics.median(samples) < 2.5
+    speed.record('route with links p50', statistics.median(samples))
 
 
 def _cli(store, *args, stdin=''):

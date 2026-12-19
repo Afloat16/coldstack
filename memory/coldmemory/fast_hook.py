@@ -3,9 +3,13 @@
 import _socket
 import os
 import sys
+import time
+
+WATCHER_SECONDS = 2.0
 
 
 def main():
+    started = time.monotonic()
     argv = sys.argv[1:]
     raw = sys.stdin.buffer.read()
     if not any(arg == '--store' or arg.startswith('--store=') for arg in argv):
@@ -13,6 +17,7 @@ def main():
         import importlib
         argv = ['--store', importlib.import_module('coldmemory.active_store').resolve(), *argv]
     try:
+        wait = min(WATCHER_SECONDS, float(argv[argv.index('--deadline') + 1])) if '--deadline' in argv else WATCHER_SECONDS
         store = argv[argv.index('--store') + 1]
         root = os.path.join(os.path.realpath(os.path.expanduser(store)), '_ledger', 'private')
         address = os.path.join(root, 'watch.sock')
@@ -23,12 +28,16 @@ def main():
         env = b'\0'.join(os.fsencode(key + '=' + os.environ[key]) for key in ('CODEX_THREAD_ID', 'CODEX_SESSION_ID', 'COLDMEMORY_NO_USAGE_LOG', 'XDG_STATE_HOME', 'TZ', 'COLDMEMORY_CLEAN_SLATE') if key in os.environ)
         client = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
         try:
-            client.settimeout(.2)
+            client.settimeout(max(.001, started + wait - time.monotonic()))
             client.connect(address)
-            client.settimeout(min(.5, float(argv[argv.index('--deadline') + 1])) if '--deadline' in argv else .5)
+            client.settimeout(max(.001, started + wait - time.monotonic()))
             client.sendall(f'CMHOOK2 {len(args)} {len(raw)} {len(env)}\n'.encode() + args + raw + env)
             response = b''
             while len(response) <= 1048576:
+                left = started + wait - time.monotonic()
+                if left <= 0:
+                    break
+                client.settimeout(left)
                 chunk = client.recv(65536)
                 if not chunk:
                     break
@@ -47,10 +56,10 @@ def main():
             client.close()
     except (OSError, ValueError, IndexError, AttributeError):
         pass
-    return run_in_process(argv, raw)
+    return run_in_process(argv, raw, time.monotonic() - started)
 
 
-def run_in_process(argv, raw):
+def run_in_process(argv, raw, spent=0.0):
     """No watcher answered: run the full hook in this interpreter instead of paying for a second one."""
     import importlib
     import io
@@ -62,10 +71,12 @@ def run_in_process(argv, raw):
     sys.stdin = io.StringIO(raw.decode(sys.stdin.encoding or 'utf-8', sys.stdin.errors or 'strict'))
     hook_cmd = importlib.import_module('coldmemory.hook_cmd')
     hook_cmd.watch_socket_tried = True
+    hook_cmd.spent_before = spent
     try:
         return hook_cmd.main(argv) or 0
     finally:
         hook_cmd.watch_socket_tried = False
+        hook_cmd.spent_before = 0.0
 
 
 if __name__ == '__main__':

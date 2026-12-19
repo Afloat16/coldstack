@@ -11,6 +11,7 @@ when a decision is in force; replacing or forgetting a decision closes its windo
 """
 
 import contextlib
+import contextvars
 import fcntl
 import json
 import os
@@ -302,12 +303,41 @@ def _checked_decide(folder, key, quote, source, author, decided, why_not, locked
         return _decide(folder, key, quote, source, author, decided, _why_not(why_not), locked, window, links)
 
 
+_LOCK_BY = contextvars.ContextVar("ledger_lock_by", default=None)
+
+
+@contextlib.contextmanager
+def lock_by(when):
+    """Inside, waiting for a ledger lock past `when` (time.monotonic) raises push.Late. A write that got its lock is
+    never cut off."""
+    token = _LOCK_BY.set(when)
+    try:
+        yield
+    finally:
+        _LOCK_BY.reset(token)
+
+
+def _wait_for_lock(fd, when):
+    while True:
+        try:
+            return fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if time.monotonic() >= when:
+                from .push import Late
+                raise Late() from None
+            time.sleep(0.005)
+
+
 @contextlib.contextmanager
 def _locked(folder):
     _mkdir(folder)
     fd = os.open(folder / ".lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        when = _LOCK_BY.get()
+        if when is None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        else:
+            _wait_for_lock(fd, when)
         yield
     finally:
         os.close(fd)

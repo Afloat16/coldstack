@@ -10,8 +10,8 @@ PostCompact, after which the next prompt gets NOW; both with no prompt between t
 opt-in PreCompact hook writes the marked lines (`rule:`, `decided:`, `why not:` ...) of the transcript's recent owner
 turns to the ledger before the client drops them, and tells the user what NOW will bring back. Token counts are
 conservative estimates (the larger of words plus punctuation and characters / 3), not a client's tokenizer. The
-owner's prompt is recorded first; after that the hook's work gives up after DEADLINE seconds and prints nothing
-rather than slow the turn. As for brief, a signed scope must be listed in COLD_ALLOWED_SCOPES; a local unsigned
+owner's prompt is recorded first; after that the hook's work gives up after DEADLINE seconds and says so
+in one line. As for brief, a signed scope must be listed in COLD_ALLOWED_SCOPES; a local unsigned
 store is the owner's own private scope and needs no allowlist. The ledger is the local owner's own data and is not
 signed: a trust key covers only the archive quotes.
 """
@@ -29,6 +29,7 @@ from pathlib import Path
 
 from . import ledger, owner_memory, workspace_truth
 from .citations import parse_citations
+from .limits import HOOK_SECONDS, NOTICE, UNSAVED
 from .redact import scrub
 
 NOW_TOKENS = 550
@@ -36,8 +37,8 @@ TURN_TOKENS = 350
 QUOTES = 5
 QUOTE_CHARS = 400
 MIN_QUOTE_CHARS = 24
-DEADLINE = 0.1
-L3_DEADLINE = 0.45
+DEADLINE = HOOK_SECONDS
+L3_DEADLINE = HOOK_SECONDS * 0.9
 RESERVED_QUOTES = 2
 QUOTE_RESERVE = 200
 MAX_CHARS = 10000
@@ -564,12 +565,14 @@ def owner_layers(folder, state, project_dir, *, diary=False, now=None, fresh=Fal
 
 
 def packet(head, text, budget=None, receipt=True):
-    """Trim optional context from the end, preserving the entire standing card and its receipt."""
+    """Trim optional context from the end, preserving the entire standing card, its receipt and a time limit notice."""
     owner = head.splitlines() if head else []
-    body = owner + (text.splitlines() if text else [])
+    extra = text.splitlines() if text else []
+    lead = [NOTICE] if NOTICE in extra else []
+    body = owner + [line for line in extra if line != NOTICE]
     required = max((n for n, line in enumerate(owner, 1) if owner_memory._CARD_KEY.search(line)), default=0)
     while body:
-        joined = "\n".join(body)
+        joined = "\n".join(lead + body)
         kept = body[:len(owner)]
         out = joined if not receipt else joined + "\n" + RECEIPT.format(
             tokens=tokens(joined), rules=sum(line.startswith('- "') and bool(owner_memory._CARD_KEY.search(line))
@@ -579,7 +582,7 @@ def packet(head, text, budget=None, receipt=True):
         if len(body) <= required or (len(out) <= MAX_CHARS and (budget is None or tokens(out) <= budget)):
             return out
         body.pop()
-    return ""
+    return "\n".join(lead)
 
 
 def _bounded(compute, seconds):
@@ -590,11 +593,12 @@ def _bounded(compute, seconds):
     except (ValueError, AttributeError):
         return compute()
     remaining = signal.getitimer(signal.ITIMER_REAL)[0]
+    started = time.monotonic()
     signal.setitimer(signal.ITIMER_REAL, min(seconds, remaining) if remaining > 0 else seconds)
     try:
         return compute()
     finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.setitimer(signal.ITIMER_REAL, max(0.001, remaining - (time.monotonic() - started)) if remaining > 0 else 0)
         signal.signal(signal.SIGALRM, previous)
 
 
@@ -611,7 +615,7 @@ def _layer3(state, head, seconds, compute):
             raise
         state.clear()
         state.update(saved)
-        return ""
+        return NOTICE
 
 
 def _packet_limit(head, packet_tokens, *, compact=False, tasks=()):
@@ -725,7 +729,7 @@ def handle(folder, event, archive=None, captured=False, *, turn_tokens=TURN_TOKE
                 except Late:
                     if not owed:
                         raise
-                    delta = ""
+                    delta = NOTICE
             return "\n".join(part for part in (owed, delta) if part)
 
         text = _layer3(state, head, l3_deadline, recall)
@@ -837,27 +841,32 @@ def main(argv=None):
     signal.signal(signal.SIGALRM, _late)
 
     archive = partial(open_archive, args.store, args.scope, args.trust_key, args.local_unsigned)
+    expires = time.monotonic() + args.deadline
+    late = UNSAVED
 
     try:
         folder = ledger.book(args.store, args.scope)
         event = json.loads(sys.stdin.read() or "{}")
         session = str(event.get("session_id") or event.get("sessionId") or "default")
-        if _event_name(event) == "UserPromptSubmit":
-            record(folder, event.get("prompt") or "", source=session,
-                   previous=_previous_assistant(event.get("transcript_path")), project=project_of(folder, event))
-        elif _event_name(event) == "PreCompact":
-            from . import wip_state
-            save_marked(folder, event.get("transcript_path"), session)
-            wip_state.capture_precompact(folder, event, session=session)
-        expires = time.monotonic() + args.deadline
+        with ledger.lock_by(max(expires, time.monotonic() + 1.0)):
+            if _event_name(event) == "UserPromptSubmit":
+                record(folder, event.get("prompt") or "", source=session,
+                       previous=_previous_assistant(event.get("transcript_path")), project=project_of(folder, event))
+            elif _event_name(event) == "PreCompact":
+                from . import wip_state
+                save_marked(folder, event.get("transcript_path"), session)
+                wip_state.capture_precompact(folder, event, session=session)
+        late = NOTICE
         try:
             if args.deadline <= 0:
                 raise Late()
-            signal.setitimer(signal.ITIMER_REAL, args.deadline)
+            signal.setitimer(signal.ITIMER_REAL, max(0.001, expires - time.monotonic()))
             name, text = handle(folder, event, archive, captured=True, expires=expires)
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
-    except (Late, OSError, ValueError, AttributeError):
+    except Late:
+        name, text = _event_name(event), late
+    except (OSError, ValueError, AttributeError):
         return
     if text and name == "PreCompact":
         print(json.dumps({"systemMessage": text}))

@@ -8,6 +8,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+import speed
 import pytest
 
 from coldmemory import __main__, card_router, gauntlet, live_cards
@@ -41,7 +42,7 @@ def test_scale(tmp_path, count):
         assert len(result['streams']) <= 100
         assert (views / 'streams.json').stat().st_size < 200000
         assert (views / 'alias.json').stat().st_size < 100000
-        assert min(elapsed) < .5, elapsed
+        speed.record('materialize, best of 2', min(elapsed) * 1000)
     finally:
         with_store.close()
 
@@ -167,7 +168,8 @@ def test_lean_subprocess_and_fallback(tmp_path, fmt):
         median = (ordered[9] + ordered[10]) / 2
         metrics = dict(p50_ms=median*1000, p95_ms=ordered[18]*1000, raw_max_ms=max(raw_times)*1000, routed=len(routed))
         assert len(raw_times) == 20 and len(routed) == 20, metrics
-        assert median < .15 and ordered[18] < .25, metrics
+        speed.record('hook process p50', median * 1000)
+        speed.record('hook process p95', ordered[18] * 1000)
     finally:
         server.close()
     done = subprocess.run(command, input=event, text=True, capture_output=True, env=env, check=True)

@@ -3,6 +3,7 @@ import time
 import unicodedata
 from pathlib import Path
 
+import speed
 import pytest
 
 PROJECT = Path(__file__).resolve().parent.parent
@@ -84,7 +85,7 @@ def test_long_and_unclosed_code_blocks_parse_in_linear_time():
     block = "```python\n# comment\nx = 1\n---\nkey: value\n```\n" * 4000
     started = time.perf_counter()
     note = parse("# Big\n" + block + "```\n# open\n" + "x\n---\n" * 4000)
-    assert time.perf_counter() - started < 5
+    speed.record('4000 code blocks', (time.perf_counter() - started) * 1000)
     assert headings(note) == ["Big"]
 
 

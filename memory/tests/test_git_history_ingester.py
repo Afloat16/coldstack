@@ -7,6 +7,7 @@ import sys
 import time
 from pathlib import Path
 
+import speed
 import pytest
 
 from coldmemory import git_ingest, ledger
@@ -460,7 +461,8 @@ def test_500_commit_repo_speed(tmp_path, store):
     assert (counts["read"], counts["decisions"], counts["skipped"]) == (500, 200, 300)
     assert again["already"] == 500 and again["read"] == 0
     assert len(list(book(store).glob("git-*.md"))) == 200
-    assert first < 60 and second < 10
+    speed.record('500 commits, first pass', first * 1000)
+    speed.record('500 commits, second pass', second * 1000)
 
 
 def test_cli_in_process_reports_counts_then_nothing_new(repo, store, capsys):

@@ -202,7 +202,7 @@ def test_long_quote_reaches_the_hook_cli_at_150_tokens(tmp_path):
 
 
 def test_first_hook_after_compile_builds_the_index_within_the_default_deadline(tmp_path):
-    assert hook_cmd.DEFAULT_DEADLINE == 1.5
+    assert 4 <= hook_cmd.DEFAULT_DEADLINE < 5
     store, _ = _vault_store(tmp_path)
     assert _index_files(store) == []
     event = {"hook_event_name": "UserPromptSubmit", "session_id": "cold", "prompt": "Which queue runs in production?"}

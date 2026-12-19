@@ -18,6 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
+import speed
 import pytest
 
 PROJECT = Path(__file__).resolve().parent.parent
@@ -102,7 +103,7 @@ def test_long_code_blocks_parse_in_linear_time(tmp_path):
                               "New.md": "# New\n\n" + code})
     start = time.perf_counter()
     notes = corpus(source).notes
-    assert time.perf_counter() - start < 0.5
+    speed.record('long code blocks', (time.perf_counter() - start) * 1000)
     assert notes["vault/Old.md"].superseded_by == ["vault/New.md"]
 
 

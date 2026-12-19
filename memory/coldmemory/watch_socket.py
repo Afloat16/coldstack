@@ -8,9 +8,11 @@ import stat
 import socket
 import socketserver
 import threading
+import time
 from pathlib import Path
 
 from . import card_router, cold_archive
+from .limits import NOTICE, SAFETY_MS, WATCHER_SECONDS
 
 
 def socket_path(store):
@@ -33,7 +35,7 @@ def socket_path(store):
     return directory / name
 
 
-def query_watch_socket(store, req, timeout_ms=15.0):
+def query_watch_socket(store, req, timeout_ms=WATCHER_SECONDS * 1000):
     if not hasattr(socket, 'AF_UNIX'):
         return None
     try:
@@ -49,7 +51,7 @@ def query_watch_socket(store, req, timeout_ms=15.0):
         return None
 
 
-WHISPER_BUDGET_MS = 8.0
+WHISPER_BUDGET_MS = SAFETY_MS
 
 
 class WatchSocket:
@@ -129,7 +131,7 @@ class WatchSocket:
             self._notes_lock.release()
 
     def _bounded_whisper(self, prompt, context, budget_ms):
-        """Run self.whisper within budget_ms on one daemon slot; return '' on timeout or overlap."""
+        """Run self.whisper within budget_ms on one daemon slot; return '' on overlap and NOTICE on timeout."""
         if budget_ms <= 0:
             return ''
         gate = vars(self).setdefault('_whisper_gate', threading.Lock())
@@ -154,7 +156,7 @@ class WatchSocket:
         except RuntimeError:
             gate.release()
             return ''
-        return result[0] if done.wait(budget_ms / 1000.0) else ''
+        return result[0] if done.wait(budget_ms / 1000.0) else NOTICE
 
     def route(self, request):
         context = request.pop('context', None)
@@ -171,7 +173,10 @@ class WatchSocket:
             budget_ms = WHISPER_BUDGET_MS
             if 'deadline_ms' in request:
                 budget_ms = min(budget_ms, max(0.0, float(request['deadline_ms']) * 0.5))
+            started = time.monotonic()
             whisper = self._bounded_whisper(prompt, context, budget_ms)
+            if 'deadline_ms' in request:
+                request['deadline_ms'] = max(0.0, float(request['deadline_ms']) - (time.monotonic() - started) * 1000)
         snapshot = self.refresh() if self._warm is None else self._refresh(routing=True)
         return card_router.route_snapshot(snapshot, **request, archive_path=self.archive(),
                                           missed_hunt_path=self.missed_hunts(), whisper=whisper)
@@ -230,9 +235,9 @@ class WatchSocket:
         if name == 'UserPromptSubmit' and state.get('cards_seen'):
             kind = 'turn'
         clean_slate = args.clean_slate or hook_cmd.clean_slate_env(env) or hook_cmd._clean_slate_prompt(prompt)
-        cold_ms = hook_cmd._cold_hook_deadline_ms()
+        cold_ms = min(hook_cmd._cold_hook_deadline_ms(), WATCHER_SECONDS * 900)
         req = dict(prompt=prompt, cwd=push._project_dir(event), turn_kind=kind, max_tokens=args.max_tokens, tz_name=(env or {}).get('TZ'),
-                   clean_slate=clean_slate, deadline_ms=cold_ms, verify_cap_ms=max(10.0, cold_ms * 0.4))
+                   clean_slate=clean_slate, deadline_ms=cold_ms, verify_cap_ms=cold_ms)
         if name == 'UserPromptSubmit':
             from . import tap_shoulder
             req['context'] = tap_shoulder.recent(event, state)

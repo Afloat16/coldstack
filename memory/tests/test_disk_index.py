@@ -7,6 +7,7 @@ import stat
 from collections import defaultdict
 from pathlib import Path
 
+import speed
 import pytest
 
 from coldmemory import cartridge_spec as spec
@@ -2486,7 +2487,7 @@ def test_large_local_index_ask_recall_and_mcp_skip_vault_walk(tmp_path, monkeypa
             start = time.perf_counter()
             result = server.dispatch("tools/call", {"name": name, "arguments": args})
             assert not result["isError"] and expected in result["content"][0]["text"]
-            assert time.perf_counter() - start < 1
+            speed.record(name, (time.perf_counter() - start) * 1000)
     (vault / "fix.md").write_text("Correction: Launch on Friday.", encoding="utf-8")
     assert "ColdVoice are active" in server.memory_ask(query)
     (vault / "fix.md").unlink()

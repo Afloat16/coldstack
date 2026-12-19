@@ -15,12 +15,14 @@ import sys
 import time
 
 from .active_store import default_store, resolve
+from .limits import HOOK_SECONDS, NOTICE, UNSAVED, WATCHER_SECONDS, noted
 
 DEFAULT_MAX_TOKENS = 150
-DEFAULT_DEADLINE = 1.5
-DEFAULT_PROMPT_DEADLINE = 2.0
-TAP_SECONDS = 0.3
-COLD_HOOK_DEADLINE_MS = 250.0
+DEFAULT_DEADLINE = HOOK_SECONDS
+TAP_SECONDS = HOOK_SECONDS / 2
+COLD_HOOK_DEADLINE_MS = HOOK_SECONDS * 900
+# Seconds fast_hook already used before it called main; they count toward the same deadline.
+spent_before = 0.0
 HOOK_CLIENTS = ("claude-code", "codex", "cursor", "opencode", "t3code", "all")
 FORMATS = ("json", "text", "cursor", "antigravity", "claude", "codex")
 _SCOPE_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
@@ -158,7 +160,7 @@ def render_snippet(client, store, *, scope="private", trust_key=None, local_unsi
             + "".join(f"        {json.dumps(tok)},\n" for tok in _store_args(
                 store, scope=scope, trust_key=trust_key, local_unsigned=local_unsigned, max_tokens=max_tokens
             ))
-            + f"      ], {{ encoding: \"utf8\", timeout: 1000, env: {{ ...process.env, PYTHONPATH: {json.dumps(root)} }} }}).trim();\n"
+            + f"      ], {{ encoding: \"utf8\", timeout: 5000, env: {{ ...process.env, PYTHONPATH: {json.dumps(root)} }} }}).trim();\n"
             '      if (recall && last) last.parts.unshift({ type: "text", text: recall });\n'
             "    } catch {}\n"
             "  },\n"
@@ -536,7 +538,13 @@ def _cold_hook_deadline_ms():
         value = float(raw)
     except ValueError:
         return COLD_HOOK_DEADLINE_MS
-    return value if 1.0 <= value <= 1000.0 else COLD_HOOK_DEADLINE_MS
+    return value if 1.0 <= value <= COLD_HOOK_DEADLINE_MS else COLD_HOOK_DEADLINE_MS
+
+
+def _time_left_ms(limit=None):
+    """limit (the router's own by default), or 90% of what is left on the hook's timer when that is less."""
+    limit = _cold_hook_deadline_ms() if limit is None else limit
+    return min(limit, signal.getitimer(signal.ITIMER_REAL)[0] * 900) if hasattr(signal, "getitimer") else limit
 
 
 def _with_deadline(deadline, fn):
@@ -786,7 +794,7 @@ def _day_packet(args, folder, session, day):
     return text if tokens(text) <= limit else ""
 
 
-def _with_cards(args, folder, event, name, prompt, text):
+def _with_cards(args, folder, event, name, prompt, text, limited):
     """While the live views lag behind a new rule or decision, the ledger packet goes out first. When it recalled no
     quote, the cards of the last views fill the room it left."""
     from . import card_router, owner_memory, push
@@ -802,10 +810,16 @@ def _with_cards(args, folder, event, name, prompt, text):
     if rules:
         limit = owner_memory.context_limit(rules, limit, card_router.CARD_ROOM)
     kind = "turn" if name == "UserPromptSubmit" else "post_compact" if args.compact_event else "session_start"
-    cold_ms = _cold_hook_deadline_ms()
+
+    def unfinished():
+        whole = noted(body)
+        return f"{whole}\n" + re.sub(r": \d+ tok", f": {push.tokens(whole)} tok", last, count=1) if counted else whole
+
+    if push.tokens(unfinished()) > limit:
+        return text
 
     def cards():
-        extra = {}
+        extra, cold_ms = {}, _time_left_ms()
         if (folder / "views/streams.json").is_file():
             snapshot = card_router.load_views(folder / "views", with_seen_links=False)
             snapshot.pop("version")
@@ -819,13 +833,21 @@ def _with_cards(args, folder, event, name, prompt, text):
                 extra["missed_hunt_path"] = hunts
         return card_router.route_snapshot(snapshot, prompt, cwd=push._project_dir(event), turn_kind=kind,
                                           max_tokens=limit - push.tokens(body) - 1, deadline_ms=cold_ms,
-                                          verify_cap_ms=max(10.0, cold_ms * 0.4), **extra)
+                                          verify_cap_ms=cold_ms, **extra)
     try:
-        found, _, receipt = _with_deadline(args.deadline, cards).rpartition("\n")
-    except (push.Late, OSError, ValueError):
+        lines = limited(cards).splitlines()
+    except push.Late:
+        return unfinished()
+    except (OSError, ValueError):
         return text
+    late = NOTICE in lines
+    found, _, receipt = "\n".join(line for line in lines if line != NOTICE).rpartition("\n")
+    if late:
+        text = unfinished()
     if not found:
         return text
+    if late:
+        body = noted(body)
     if not counted:
         return f"{body}\n{found}"
     receipt = receipt.replace("L0:0 rules", f"L0:{counted[1]} rules")
@@ -837,7 +859,7 @@ def _with_cards(args, folder, event, name, prompt, text):
 
 def _execute_hook(args, stdin_text=None, *, _min_tokens=40):
     if args.deadline is None:
-        args.deadline = DEFAULT_PROMPT_DEADLINE if args.prompt is not None else DEFAULT_DEADLINE
+        args.deadline = DEFAULT_DEADLINE
     if not (_min_tokens <= args.max_tokens <= 1000):
         raise ValueError("--max-tokens must be between 40 and 1000")
     if not (0.01 <= args.deadline <= 30.0):
@@ -845,10 +867,26 @@ def _execute_hook(args, stdin_text=None, *, _min_tokens=40):
 
     from . import push
 
+    begun = time.monotonic()
+    end = begun + args.deadline - spent_before
+    # Checking trust and saving the prompt get at least a second, however short --deadline is, within the host's limit.
+    save_by = max(end, begun + min(1.0, HOOK_SECONDS - spent_before))
+    saving = args.capture if args.prompt is not None else not args.no_capture
+
+    def limited(fn):
+        return _with_deadline(max(0.001, end - time.monotonic()), fn)
+
     try:
-        args.local_unsigned = _with_deadline(args.deadline, lambda: _local_unsigned(args))
+        args.local_unsigned = _with_deadline(max(0.001, save_by - time.monotonic()), lambda: _local_unsigned(args))
     except push.Late:
-        return "", ""
+        args.card_handled = True
+        name = args.event
+        if args.prompt is None:
+            try:
+                name = push._event_name(json.loads(sys.stdin.read() if stdin_text is None else stdin_text))
+            except (ValueError, AttributeError):
+                name = "UserPromptSubmit"
+        return name, UNSAVED if saving and name in ("UserPromptSubmit", "PreCompact") else NOTICE
 
     if not _scope_allowed(args.scope, args.trust_key, args.local_unsigned):
         if args.prompt is not None:
@@ -872,8 +910,7 @@ def _execute_hook(args, stdin_text=None, *, _min_tokens=40):
             from . import push
 
             try:
-                text = _with_deadline(
-                    args.deadline,
+                text = limited(
                     lambda: _run_stateless_prompt(
                         args.store, args.scope, args.trust_key, args.local_unsigned, args.prompt,
                         max_tokens=args.max_tokens,
@@ -882,7 +919,7 @@ def _execute_hook(args, stdin_text=None, *, _min_tokens=40):
                     ),
                 )
             except push.Late:
-                return event_name, ""
+                return event_name, NOTICE
             _record_hook_usage(event_name, args.store, args.scope, text, _provider(args))
             return event_name, text
         event = {
@@ -933,15 +970,20 @@ def _execute_hook(args, stdin_text=None, *, _min_tokens=40):
                 return name, ""
 
         # Complete atomic ledger capture BEFORE arming the deadline timer so SIGALRM never splits a turn write.
-        if capture_enabled and name == "UserPromptSubmit":
-            push.record(
-                folder, prompt_str, source=session,
-                previous=push._previous_assistant(event.get("transcript_path")), project=push.project_of(folder, event),
-            )
-        elif capture_enabled and name == "PreCompact":
-            from . import wip_state
-            push.save_marked(folder, event.get("transcript_path"), session)
-            wip_state.capture_precompact(folder, event, session=session)
+        try:
+            with ledger.lock_by(save_by):
+                if capture_enabled and name == "UserPromptSubmit":
+                    push.record(
+                        folder, prompt_str, source=session,
+                        previous=push._previous_assistant(event.get("transcript_path")), project=push.project_of(folder, event),
+                    )
+                elif capture_enabled and name == "PreCompact":
+                    from . import wip_state
+                    push.save_marked(folder, event.get("transcript_path"), session)
+                    wip_state.capture_precompact(folder, event, session=session)
+        except push.Late:
+            args.card_handled = True
+            return name, UNSAVED
 
         if clean_slate or _clean_slate_prompt(prompt_str):
             from . import card_router
@@ -958,7 +1000,7 @@ def _execute_hook(args, stdin_text=None, *, _min_tokens=40):
         from . import day_lookup
         day = day_lookup.parse(ledger.owner_words(prompt_str)) if name == "UserPromptSubmit" else None
         if day:
-            text = _with_deadline(args.deadline, lambda: _day_packet(args, folder, session, day))
+            text = limited(lambda: _day_packet(args, folder, session, day))
             args.card_handled = True
             if args.no_meter and text.rpartition('\n')[2].startswith('[ColdMemory:'):
                 text = text.rpartition('\n')[0]
@@ -987,25 +1029,30 @@ def _execute_hook(args, stdin_text=None, *, _min_tokens=40):
                 tasks = wip_state.open_tasks(folder, cwd=push._project_dir(event), session=session)
                 if tasks:
                     request["open_tasks"] = tasks
-            cold_ms = _cold_hook_deadline_ms()
-
             def deliver():
                 text = None
                 if _watcher_listening(args.store):
                     from . import watch_socket
-                    text = watch_socket.query_watch_socket(
-                        args.store, dict(request, context=context) if name == "UserPromptSubmit" else request,
-                        timeout_ms=min(15, args.deadline * 1000))
+                    wait_ms = min(WATCHER_SECONDS, args.deadline) * 1000
+                    asked = dict(request, deadline_ms=wait_ms * 0.9)
+                    if name == "UserPromptSubmit":
+                        asked["context"] = context
+                    text = watch_socket.query_watch_socket(args.store, asked, timeout_ms=wait_ms)
                 if text is not None:
                     return text
+                started = time.monotonic()
+                tap_ms = _time_left_ms(TAP_SECONDS * 1000)
                 whisper = (_tap_shoulder(archive, prompt_str, context, folder=folder)
                            if name == "UserPromptSubmit" and request["max_tokens"] >= 300 else "")
+                if (time.monotonic() - started) * 1000 >= tap_ms:
+                    whisper = noted(whisper)
+                cold_ms = _time_left_ms()
                 spare, hunts = folder / "archive.sqlite", folder / "missed_hunts.sqlite"
                 return card_router.route_prompt(
                     folder / "views", **request, archive_path=spare if spare.is_file() else None,
                     missed_hunt_path=hunts if hunts.is_file() else None, deadline_ms=cold_ms,
-                    verify_cap_ms=max(10.0, cold_ms * 0.4), whisper=whisper)
-            text = _with_deadline(args.deadline, deliver)
+                    verify_cap_ms=cold_ms, whisper=whisper)
+            text = limited(deliver)
         else:
             text = None
         if text or text is not None and views_state == "live":
@@ -1019,8 +1066,7 @@ def _execute_hook(args, stdin_text=None, *, _min_tokens=40):
             _record_hook_usage(name, args.store, args.scope, text, provider)
             return name, text
 
-        ev_name, text = _with_deadline(
-            args.deadline,
+        ev_name, text = limited(
             lambda: push.handle(
                 folder, event, archive, captured=True,
                 refresh_context=provider == "antigravity" or name == "PostCompact" or event.get("source") == "compact",
@@ -1032,11 +1078,12 @@ def _execute_hook(args, stdin_text=None, *, _min_tokens=40):
             ),
         )
         if views_state and text:
-            text = _with_cards(args, folder, event, ev_name, ledger.owner_words(prompt_str), text)
+            text = _with_cards(args, folder, event, ev_name, ledger.owner_words(prompt_str), text, limited)
         _record_hook_usage(ev_name, args.store, args.scope, text, provider)
         return ev_name, text
     except push.Late:
-        return "", ""
+        args.card_handled = True
+        return name, NOTICE
     except (OSError, ValueError, AttributeError, TypeError):
         if direct_prompt:
             raise
@@ -1172,7 +1219,7 @@ def _fast_parse_exec_args(argv):
     if store is None:
         store = resolve()
     if deadline is None:
-        deadline = DEFAULT_PROMPT_DEADLINE if prompt is not None else DEFAULT_DEADLINE
+        deadline = DEFAULT_DEADLINE
     return _FastArgs(
         store, scope, trust_keys, local_unsigned, max_tokens, deadline,
         prompt, event, session, capture, no_capture, no_skip_trivial, fmt,
@@ -1202,7 +1249,7 @@ def build_parser():
                         help=f"token budget for optional context (default: {DEFAULT_MAX_TOKENS}). "
                              "Standing owner rules always ship in full")
     parser.add_argument("--deadline", type=float, default=None,
-                        help=f"fail-open timeout in seconds (default: {DEFAULT_DEADLINE} stdin, {DEFAULT_PROMPT_DEADLINE} --prompt); "
+                        help=f"fail-open timeout in seconds (default: {DEFAULT_DEADLINE}); "
                              "with --format antigravity it also bounds L3 quotes, which otherwise get 0.45")
     parser.add_argument("--prompt", help="run direct auto-recall for a prompt string instead of reading hook JSON on stdin")
     parser.add_argument("--event", choices=_VALID_EVENTS, default="UserPromptSubmit",

@@ -6,10 +6,11 @@ import sys
 from pathlib import Path
 
 import pytest
+import speed
 
 os.environ["COLDMEMORY_NO_USAGE_LOG"] = "1"
 
-# Tests that fail when a few milliseconds are lost. .fleet/verify.sh runs them alone, after the parallel pass.
+# Tests that measure speed or a time limit. .fleet/verify.sh runs them alone, after the parallel pass.
 TIMED = frozenset("""
 test_3500_threads_wake_dusty_project
 test_unverified_index_without_owner_links_keeps_the_normal_shortlist
@@ -21,7 +22,7 @@ test_async_logger_drops_instead_of_blocking_when_full
 test_battle_2_offline_mid_work_then_reconnect
 test_bounded_milestones
 test_cold_hook_budget_env_override
-test_delayed_whisper_keeps_socket_card_fast_and_skips_suppressed_turns
+test_slow_whisper_is_waited_for_a_stuck_one_is_reported_and_suppressed_turns_skip_it
 test_dusty_wake_never_waits_past_the_deadline_for_a_busy_reader
 test_end_to_end_sync_notion_reindex_recall_update_and_forget
 test_enqueue_adds_no_meaningful_latency_to_the_recall_hot_path
@@ -60,18 +61,16 @@ test_scan_performance_on_4kb_claude_md
 test_socket_answers_requests_while_a_reload_is_parsing
 test_socket_latency_reload_and_fallback
 test_wake_fails_closed_and_handles_punctuation
-test_warm_hub_and_socket_keep_the_10ms_verify_cap_only_cold_hook_gets_more
 test_warm_packet_latency_p95
 test_warm_watcher_stays_fast_and_shows_topic_memory
 test_warm_watcher_whispers_from_client_context_and_stays_fast
 test_watch_socket_passes_the_archive_and_keeps_a_warm_reader
 """.split())
-PATIENT = dict(deadline_ms=1000.0, verify_cap_ms=1000.0)
 SLOWEST_FIRST = ("test_bench_v1.py", "test_stage2_s2_archive_and_obsidian.py", "test_init_onboarding.py", "test_memory_arena.py")
 
 
 def pytest_configure(config):
-    config.addinivalue_line("markers", "timed: has a tight time limit, so it must not share the machine with other tests")
+    config.addinivalue_line("markers", "timed: measures speed or a time limit, so it must not share the machine with other tests")
 
 
 def pytest_collection_modifyitems(config, items):
@@ -93,17 +92,21 @@ def _isolated_active_store(monkeypatch, tmp_path_factory):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path_factory.mktemp("xdg-config")))
 
 
-@pytest.fixture(autouse=True)
-def _patient_answers(request, monkeypatch):
-    """Untimed tests check what an answer says, so a busy machine must not empty it: raise the router's default limits.
-    Limits a test passes itself, and the product's defaults in the timed tests, stay as they are."""
-    if request.node.get_closest_marker("timed"):
-        return
-    from coldmemory import card_router
-    for route in (card_router.route_prompt, card_router.route_snapshot):
-        code, defaults = route.__code__, route.__defaults__
-        names = code.co_varnames[:code.co_argcount][-len(defaults):]
-        monkeypatch.setattr(route, "__defaults__", tuple(map(PATIENT.get, names, defaults)))
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    report = (yield).get_result()
+    if call.when == "call":
+        report.user_properties += [("speed", row) for row in speed.MEASURED]
+        speed.MEASURED.clear()
+
+
+def pytest_terminal_summary(terminalreporter):
+    rows = [(report.nodeid.rpartition("::")[2], *row) for kind in ("passed", "failed")
+            for report in terminalreporter.getreports(kind) for name, row in report.user_properties if name == "speed"]
+    if rows:
+        terminalreporter.section("speed, measured and never failing")
+        for test, name, value in sorted(rows):
+            terminalreporter.write_line(f"{value:12.3f} ms  {test}: {name}")
 
 
 @pytest.fixture

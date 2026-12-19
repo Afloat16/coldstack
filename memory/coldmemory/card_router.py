@@ -13,6 +13,7 @@ from pathlib import Path
 
 from . import claim_admission, cold_archive, ledger, live_cards, owner_memory, seen_links, session_brief, workspace_truth
 from .hook_cmd import CLEAN_SLATE_PREFIX
+from .limits import NOTICE, SAFETY_MS, noted
 from .push import TOKEN_PATTERN, tokens
 
 COMPACT_OWNER_INDEX = 'Owner rules (override defaults; rules/<name>.md:7 unless :N):'
@@ -398,8 +399,8 @@ def _restricted(snapshot, allowed_scopes):
 
 
 def route_prompt(views_dir, prompt, cwd=None, turn_kind='turn', max_tokens=480,
-                 deadline_ms=25.0, now=None, tz_name=None, clean_slate=False, archive_path=None,
-                 missed_hunt_path=None, open_tasks=None, allowed_scopes=None, verify_cap_ms=10.0, whisper='',
+                 deadline_ms=SAFETY_MS, now=None, tz_name=None, clean_slate=False, archive_path=None,
+                 missed_hunt_path=None, open_tasks=None, allowed_scopes=None, verify_cap_ms=SAFETY_MS, whisper='',
                  excluded_paths=()):
     views = Path(views_dir)
     spare = archive_path or missed_hunt_path or open_tasks
@@ -428,7 +429,7 @@ def _name_overlap(name, sid, prompt):
     return len(set(_terms(prompt)) & set(_terms(name + ' ' + sid)))
 
 
-def _wake_dusty(archive_path, prompt, streams, end, stat_cache, deadline_ms, allowed_scopes=None):
+def _wake_dusty(archive_path, prompt, streams, end, stat_cache, deadline_ms, allowed_scopes=None, late=None):
     remaining = (end - time.monotonic()) * 1000
     if remaining <= 0 or not cold_archive.warm_reader(archive_path, timeout_ms=remaining):
         return []
@@ -436,14 +437,27 @@ def _wake_dusty(archive_path, prompt, streams, end, stat_cache, deadline_ms, all
     if budget <= 0:
         return []
     cards = cold_archive.wake_archived_cards(archive_path, prompt, exclude_sids=set(streams), limit=3,
-                                             deadline_ms=budget, stat_cache=stat_cache, allowed_scopes=allowed_scopes)
+                                             deadline_ms=budget, stat_cache=stat_cache, allowed_scopes=allowed_scopes, late=late)
     return [card for card in cards
             if (card['spans'] or card['slot_a'] or card['slot_c']) and _named(card['name'], card['sid'], prompt)]
 
 
 def route_snapshot(snapshot, prompt, cwd=None, turn_kind='turn', max_tokens=480,
-                   deadline_ms=25.0, now=None, tz_name=None, clean_slate=False, archive_path=None,
-                   missed_hunt_path=None, open_tasks=None, allowed_scopes=None, verify_cap_ms=10.0, whisper=''):
+                   deadline_ms=SAFETY_MS, now=None, tz_name=None, clean_slate=False, archive_path=None,
+                   missed_hunt_path=None, open_tasks=None, allowed_scopes=None, verify_cap_ms=SAFETY_MS, whisper=''):
+    """The packet for one prompt. When a time limit cut the work short, the packet starts with a line that says so, and
+    so does a whisper that was cut short."""
+    late = []
+    if whisper.startswith(NOTICE):
+        late.append('whisper')
+        whisper = whisper[len(NOTICE):].lstrip()
+    packet = _route(snapshot, prompt, cwd, turn_kind, max_tokens, deadline_ms, now, tz_name, clean_slate, archive_path,
+                    missed_hunt_path, open_tasks, allowed_scopes, verify_cap_ms, whisper, late)
+    return noted(packet) if late and max_tokens > 0 else packet
+
+
+def _route(snapshot, prompt, cwd, turn_kind, max_tokens, deadline_ms, now, tz_name, clean_slate, archive_path,
+           missed_hunt_path, open_tasks, allowed_scopes, verify_cap_ms, whisper, late):
     """With allowed_scopes set, cards, dusty archive cards, learned hints and the owner's private lines outside
     those scopes are dropped before scoring, and scores use only the allowed cards. A card with no scope is dropped.
     Normal turns may include an archive whisper at 300 tokens or a short matching milestone at any budget.
@@ -497,6 +511,7 @@ def route_snapshot(snapshot, prompt, cwd=None, turn_kind='turn', max_tokens=480,
     roots = {term.removesuffix('s') for term in query}
     for sid, card in streams.items():
         if time.monotonic() >= end:
+            late.append('ranking')
             break
         doc = documents[sid]
         overlap = query & doc.keys()
@@ -533,11 +548,15 @@ def route_snapshot(snapshot, prompt, cwd=None, turn_kind='turn', max_tokens=480,
     stat_cache = {}
     verify_end = None
 
-    def verify_left():
+    def verified(sid):
         nonlocal verify_end
         if verify_end is None:
             verify_end = min(end, time.monotonic() + verify_cap_ms / 1000)
-        return max(0, (verify_end - time.monotonic()) * 1000)
+        left = max(0, (verify_end - time.monotonic()) * 1000)
+        card = live_cards.verify_card_spans(streams[sid], deadline_ms=left, now=clock, stat_cache=stat_cache)
+        if card.get('late'):
+            late.append('quotes')
+        return card
     ordered = sorted(ranked, key=lambda pair: (personal and streams[pair[1]].get('corpus') == 'third_party', -pair[0], pair[1]))
     selected = ordered[:3]
     if 'links' in query:
@@ -545,7 +564,7 @@ def route_snapshot(snapshot, prompt, cwd=None, turn_kind='turn', max_tokens=480,
             return bool(re.search(r'index|reading|papers', streams[sid]['name'] + ' ' + sid, re.I))
         owner_links = 'links:owner' if any(streams.get('links:owner', {}).get(slot) for slot in ('slot_a', 'slot_b', 'slot_c', 'links')) else None
         def verified_index(sid):
-            verified_cache[sid] = live_cards.verify_card_spans(streams[sid], deadline_ms=verify_left(), now=clock, stat_cache=stat_cache)
+            verified_cache[sid] = verified(sid)
             return any(item.get('spans') for item in verified_cache[sid]['slot_b'])
         curated = next((sid for _, sid in ordered if index_like(sid) and any(item.get('spans') for item in streams[sid]['slot_b'])
                         and verified_index(sid)), None)
@@ -569,7 +588,7 @@ def route_snapshot(snapshot, prompt, cwd=None, turn_kind='turn', max_tokens=480,
                 tap = [reminder]
     if (archive_path and not reminder and _terms(prompt)
             and not any(_named(streams[sid]['name'], sid, prompt) for _, sid in selected)):
-        woken = _wake_dusty(archive_path, prompt, hot_sids, end, stat_cache, deadline_ms, allowed_scopes)
+        woken = _wake_dusty(archive_path, prompt, hot_sids, end, stat_cache, deadline_ms, allowed_scopes, late)
         dusty = max(woken, key=lambda card: _name_overlap(card['name'], card['sid'], prompt), default=None)
         hot_best = max((_name_overlap(streams[sid]['name'], sid, prompt) for _, sid in selected), default=-1)
         if dusty and _name_overlap(dusty['name'], dusty['sid'], prompt) > hot_best:
@@ -580,6 +599,8 @@ def route_snapshot(snapshot, prompt, cwd=None, turn_kind='turn', max_tokens=480,
     if missed_hunt_path and time.monotonic() < end and Path(missed_hunt_path).is_file():
         from . import missed_hunt
         hints = missed_hunt.verified_hints(missed_hunt_path, prompt, deadline=end)
+    if time.monotonic() >= end:
+        late.append('lookup')
     active_tasks = list(open_tasks) if (turn_kind == 'post_compact' and open_tasks) else []
     truth = (workspace_truth.line(snapshot['ledger'], cwd, min(workspace_truth.LINE_TOKENS, limit // 2)) if snapshot.get('ledger')
              and (allowed_scopes is None or 'private' in allowed_scopes) else '')
@@ -676,8 +697,7 @@ def route_snapshot(snapshot, prompt, cwd=None, turn_kind='turn', max_tokens=480,
     card_budget = min(400, max(0, room - 1))
     any_evidence = False
     for card_index, (_, sid) in enumerate(selected):
-        card = verified_cache.get(sid) or live_cards.verify_card_spans(streams[sid], deadline_ms=verify_left(), now=clock,
-                                                                       stat_cache=stat_cache)
+        card = verified_cache.get(sid) or verified(sid)
         total += len(streams[sid].get('spans', []))
         valid += len(card['spans'])
         candidates = []
@@ -777,6 +797,8 @@ def route_snapshot(snapshot, prompt, cwd=None, turn_kind='turn', max_tokens=480,
         lines.insert(0, brief)
     if truth:
         lines.insert(0, truth)
+    lead = [NOTICE] if late else []
+    lines = lead + lines
     if not lines:
         return ''
     while True:
@@ -798,7 +820,7 @@ def route_snapshot(snapshot, prompt, cwd=None, turn_kind='turn', max_tokens=480,
                 break
             count = length_bound
         text = (body + '\n' + receipt).lstrip()
-        if lines in ([owner], [truth, owner]) or tokens(text) <= limit + truth_room + (brief_room if briefed else 0):
+        if lines in (lead + [owner], lead + [truth, owner]) or tokens(text) <= limit + truth_room + (brief_room if briefed else 0):
             return text
         if world_text in lines:
             lines.remove(world_text)

@@ -130,7 +130,7 @@ def test_fast_hook_hands_the_resolved_store_to_the_watcher(room, monkeypatch):
     monkeypatch.setattr(sys, "argv", ["fast_hook.py", "--scope", "private"])
     monkeypatch.setattr(sys, "path", list(sys.path))
     monkeypatch.setattr(sys, "stdin", Namespace(buffer=io.BytesIO(b"{}")))
-    monkeypatch.setattr(fast_hook, "run_in_process", lambda argv, raw: seen.append(argv) or 0)
+    monkeypatch.setattr(fast_hook, "run_in_process", lambda argv, raw, *_: seen.append(argv) or 0)
     assert fast_hook.main() == 0
     monkeypatch.setattr(sys, "argv", ["fast_hook.py", f"--store={room / 'flag'}"])
     monkeypatch.setattr(sys, "stdin", Namespace(buffer=io.BytesIO(b"{}")))
