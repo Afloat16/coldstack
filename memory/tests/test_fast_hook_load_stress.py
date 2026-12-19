@@ -4,11 +4,14 @@ import queue
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import types
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+import pytest
 
 from coldmemory import __main__, card_router, live_cards
 from coldmemory.event_log import EventStore, scan_reality_paths
@@ -16,6 +19,15 @@ from coldmemory.watch_socket import WatchSocket, socket_path
 
 FAST_HOOK = str(Path(__main__.__file__).with_name('fast_hook.py'))
 CALLERS, CALLS = 20, 200
+
+
+@pytest.fixture
+def short_store():
+    """A store whose socket path is short: with a long one and no watcher, the hook never tries the socket."""
+    with tempfile.TemporaryDirectory(prefix='c', dir='/tmp') as directory:
+        _store(Path(directory))
+        assert socket_path(directory) == Path(directory).resolve() / '_ledger/private/watch.sock'
+        yield Path(directory)
 
 
 def _store(tmp_path):
@@ -119,25 +131,27 @@ def test_server_waits_as_long_as_the_hook_client(tmp_path, monkeypatch):
         server.close()
 
 
-def test_stale_socket_falls_back_without_waiting(tmp_path):
-    _store(tmp_path)
-    path = socket_path(tmp_path)
+def test_stale_socket_falls_back_without_waiting(short_store):
+    path = socket_path(short_store)
     stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     stale.bind(str(path))
     stale.close()
-    elapsed = _call(tmp_path, 0)
+    elapsed = _call(short_store, 0)
     assert path.exists() and elapsed < 30
 
 
-def test_silent_socket_is_bounded_by_the_hook_deadline(tmp_path):
-    _store(tmp_path)
-    path = socket_path(tmp_path)
+def test_silent_socket_is_bounded_by_the_hook_deadline(short_store):
+    path = socket_path(short_store)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as silent:
         silent.bind(str(path))
         silent.listen(1)
         start = time.perf_counter()
-        _call(tmp_path, 0, '--deadline', '0.2')
+        _call(short_store, 0, '--deadline', '2')
         elapsed = time.perf_counter() - start
+        silent.settimeout(1)
+        asked = silent.accept()[0]
+        with asked:
+            assert asked.recv(7) == b'CMHOOK2'
     assert elapsed < 30
 
 

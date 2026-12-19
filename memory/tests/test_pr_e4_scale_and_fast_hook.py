@@ -401,7 +401,7 @@ def test_warm_session_state_usage_and_capture_context(tmp_path, monkeypatch):
     import threading
     captured = threading.Event()
     def record(folder, text, **kwargs):
-        recorded.append((text, kwargs))
+        recorded.append((text, dict(kwargs, project=kwargs['project']())))
         if len(recorded) == 2:
             captured.set()
     monkeypatch.setattr(push, 'record', record)

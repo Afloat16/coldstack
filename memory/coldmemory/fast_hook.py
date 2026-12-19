@@ -17,7 +17,7 @@ def main():
         import importlib
         argv = ['--store', importlib.import_module('coldmemory.active_store').resolve(), *argv]
     try:
-        wait = min(WATCHER_SECONDS, float(argv[argv.index('--deadline') + 1])) if '--deadline' in argv else WATCHER_SECONDS
+        wait = min(WATCHER_SECONDS, float(argv[argv.index('--deadline') + 1]) / 2) if '--deadline' in argv else WATCHER_SECONDS
         store = argv[argv.index('--store') + 1]
         root = os.path.join(os.path.realpath(os.path.expanduser(store)), '_ledger', 'private')
         address = os.path.join(root, 'watch.sock')

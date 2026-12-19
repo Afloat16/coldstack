@@ -975,7 +975,8 @@ def _execute_hook(args, stdin_text=None, *, _min_tokens=40):
                 if capture_enabled and name == "UserPromptSubmit":
                     push.record(
                         folder, prompt_str, source=session,
-                        previous=push._previous_assistant(event.get("transcript_path")), project=push.project_of(folder, event),
+                        previous=push._previous_assistant(event.get("transcript_path")),
+                        project=lambda: push.project_of(folder, event),
                     )
                 elif capture_enabled and name == "PreCompact":
                     from . import wip_state
@@ -1033,7 +1034,7 @@ def _execute_hook(args, stdin_text=None, *, _min_tokens=40):
                 text = None
                 if _watcher_listening(args.store):
                     from . import watch_socket
-                    wait_ms = min(WATCHER_SECONDS, args.deadline) * 1000
+                    wait_ms = min(WATCHER_SECONDS, args.deadline / 2) * 1000
                     asked = dict(request, deadline_ms=wait_ms * 0.9)
                     if name == "UserPromptSubmit":
                         asked["context"] = context

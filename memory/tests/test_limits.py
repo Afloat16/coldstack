@@ -5,7 +5,10 @@ import fcntl
 import io
 import json
 import os
+import signal
 import socket
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -192,12 +195,51 @@ def test_a_write_outside_a_hook_still_waits_for_the_lock(ruled):
     assert saved_prompts(ruled)[-1] == "harbor deploy day"
 
 
+@pytest.mark.parametrize("entry", ("hook", "push", "watcher"))
+def test_the_prompt_is_on_disk_before_git_is_asked_for_the_project(ruled, monkeypatch, capsys, tmp_path, entry):
+    from coldmemory import owner_memory
+    from coldmemory.watch_socket import WatchSocket
+
+    seen = []
+    monkeypatch.setattr(owner_memory, "_git", lambda *args: seen.append(saved_prompts(ruled)[-1]) or "")
+    event = dict(json.loads(EVENT), cwd=str(tmp_path))
+    if entry == "watcher":
+        WatchSocket.capture(Namespace(root=ledger.book(ruled, "private")), event)
+    else:
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(event)))
+        assert not (hook_cmd if entry == "hook" else push).main(["--store", str(ruled), "--local-unsigned"])
+    assert seen and set(seen) == {"harbor deploy day"}
+
+
+def test_a_hook_killed_while_git_hangs_has_saved_the_prompt(ruled, tmp_path):
+    asked, git = tmp_path / "asked", tmp_path / "bin/git"
+    git.parent.mkdir()
+    git.write_text(f"#!/bin/sh\n: > '{asked}'\nexec sleep 60\n")
+    git.chmod(0o755)
+    env = dict(os.environ, PATH=f"{git.parent}{os.pathsep}{os.environ['PATH']}", XDG_STATE_HOME=str(tmp_path / "state"))
+    hook = subprocess.Popen([sys.executable, "-I", "-S", fast_hook.__file__, "--store", str(ruled), "--local-unsigned"],
+                            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, env=env, start_new_session=True)
+    try:
+        hook.stdin.write(json.dumps(dict(json.loads(EVENT), cwd=str(tmp_path))).encode())
+        hook.stdin.close()
+        for _ in range(3000):
+            if asked.exists() or hook.poll() is not None:
+                break
+            time.sleep(0.01)
+        assert asked.exists()
+    finally:
+        os.killpg(hook.pid, signal.SIGKILL)
+        hook.wait(30)
+    assert saved_prompts(ruled)[-1] == "harbor deploy day"
+
+
 def test_a_wait_that_used_up_the_deadline_does_not_lose_the_prompt(ruled, monkeypatch):
     def check(args):
         time.sleep(0.05)
         return True
 
     monkeypatch.setattr(hook_cmd, "_local_unsigned", check)
+    monkeypatch.setattr(push, "handle", lambda *args, **kwargs: time.sleep(60))
     monkeypatch.setattr(hook_cmd, "spent_before", 0.1)
     args = hook_args(ruled, "--deadline", "0.1")
     args.no_capture = False

@@ -480,7 +480,8 @@ def capture_words(text, created_by="user"):
 def record(folder, text, *, source="", previous="", when=None, created_by="user", project=None):
     """Keep one owner turn (ledger.capture), then run the owner-rule detector on it when the ledger appended it.
     Rows another agent wrote are never kept. A turn with a guard finding is kept without applying its marked lines.
-    Decisions and rules it writes are attributed to project for the project diary."""
+    Decisions and rules it writes are attributed to project for the project diary. A function given as project is
+    called only once the turn is on disk, so a Git command that hangs cannot lose it."""
     text = capture_words(text, created_by)
     if not text:
         return []
@@ -491,6 +492,8 @@ def record(folder, text, *, source="", previous="", when=None, created_by="user"
         written = []
     else:
         written = ledger.capture(folder, text, source=source, previous=previous, when=when)
+    if callable(project):
+        project = project()
     try:
         line = _appended_line(folder, before, scrub(ledger.owner_words(text).strip()), source)
         outcomes = owner_memory.observe(folder, text, line=line, source=source, when=when,
@@ -851,7 +854,7 @@ def main(argv=None):
         with ledger.lock_by(max(expires, time.monotonic() + 1.0)):
             if _event_name(event) == "UserPromptSubmit":
                 record(folder, event.get("prompt") or "", source=session,
-                       previous=_previous_assistant(event.get("transcript_path")), project=project_of(folder, event))
+                       previous=_previous_assistant(event.get("transcript_path")), project=lambda: project_of(folder, event))
             elif _event_name(event) == "PreCompact":
                 from . import wip_state
                 save_marked(folder, event.get("transcript_path"), session)

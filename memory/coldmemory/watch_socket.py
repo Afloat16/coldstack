@@ -297,7 +297,7 @@ class WatchSocket:
             return
         try:
             push.record(self.root, text, source=event.get('session_id') or event.get('conversationId') or 'watch',
-                        previous=push._previous_assistant(event.get('transcript_path')), project=push.project_of(self.root, event, env=env))
+                        previous=push._previous_assistant(event.get('transcript_path')), project=lambda: push.project_of(self.root, event, env=env))
         except (OSError, ValueError):
             return
 
