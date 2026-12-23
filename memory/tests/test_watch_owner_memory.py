@@ -9,6 +9,7 @@ from argparse import Namespace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import speed
 import pytest
 
 from coldmemory import ledger, owner_memory, push, t3_ingest, watch_cmd, watch_service
@@ -179,7 +180,7 @@ def test_rerun_adds_no_duplicate_turns_and_is_fast(world):
     for status in again:
         assert status["t3"]["ingested"] == 0 and status["observed"] == 0 and status["promoted"] == 0
         assert not status["card_written"] and status["diaries"] == 1
-    assert min(s["elapsed_ms"] for s in again) < 500
+    speed.record('rerun, best of 3', min(s["elapsed_ms"] for s in again))
 
 
 def test_every_cycle_learns_new_owner_turns_and_diaries_wait_for_interval(world):

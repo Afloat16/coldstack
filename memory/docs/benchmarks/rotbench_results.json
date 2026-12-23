@@ -1,0 +1,924 @@
+{
+ "version": "rotbench-rival-proof-v1",
+ "suites": {
+  "drift": {
+   "suite": "drift",
+   "cases": 38,
+   "passed": 38,
+   "current_shown": 38,
+   "stale_leaks": 0,
+   "rows": [
+    {
+     "id": "brightsmile-dental-fee",
+     "kind": "dated_frontmatter",
+     "question": "What does Brightsmile Dental charge for a late cancellation?",
+     "current": "114",
+     "current_shown": true,
+     "current_first": true,
+     "stale_leak": false,
+     "pass": true,
+     "first_shown": "Brightsmile Dental charges a 114 dollar fee when a client cancels less than 24 hours ahead."
+    },
+    {
+     "id": "oakridge-law-office-fee",
+     "kind": "dated_line",
+     "question": "What does Oakridge Law Office charge for a late cancellation?",
+     "current": "128",
+     "current_shown": true,
+     "current_first": true,
+     "stale_leak": false,
+     "pass": true,
+     "first_shown": "Oakridge Law Office charges a 128 dollar fee when a client cancels less than 24 hours ahead."
+    },
+    {
+     "id": "pinecrest-veterinary-clinic-fee",
+     "kind": "explicit_text",
+     "question": "What does Pinecrest Veterinary Clinic charge for a late cancellation?",
+     "current": "142",
+     "current_shown": true,
+     "current_first": true,
+     "stale_leak": false,
+     "pass": true,
+     "first_shown": "Pinecrest Veterinary Clinic charges a 142 dollar fee when a client cancels less than 24 hours ahead."
+    },
+    {
+     "id": "northgate-physical-therapy-fee",
+     "kind": "wikilink",
+     "question": "What does Northgate Physical Therapy charge for a late cancellation?",
+     "current": "156",
+     "current_shown": true,
+     "current_first": true,
+     "stale_leak": false,
+     "pass": true,
+     "first_shown": "Northgate Physical Therapy charges a 156 dollar fee when a client cancels less than 24 hours ahead."
+    },
+    {
+     "id": "lakeside-accounting-fee",
+     "kind": "ledger",
+     "question": "What does Lakeside Accounting charge for a late cancellation?",
+     "current": "170",
+     "current_shown": true,
+     "current_first": true,
+     "stale_leak": false,
+     "pass": true,
+     "first_shown": "Lakeside Accounting charges a 170 dollar fee when a client cancels less than 24 hours ahead."
+    },
+    {
+     "id": "marlow-family-optometry-fee",
+     "kind": "chain3",
+     "question": "What does Marlow Family Optometry charge for a late cancellation?",
+     "current": "191",
+     "current_shown": true,
+     "current_first": true,
+     "stale_leak": false,
+     "pass": true,
+     "first_shown": "Marlow Family Optometry charges a 191 dollar fee when a client cancels less than 24 hours ahead."
+    },
+    {
+     "id": "brightsmile-dental-contact",
+     "kind": "dated_line",
+     "question": "Who is the billing contact at Brightsmile Dental?",
+     "current": "Bruno Calder P.",
+     "current_shown": true,
+     "current_first": true,
+     "stale_leak": false,
+     "pass": true,
+     "first_shown": "The billing contact at Brightsmile Dental is Bruno Calder P.."
+    },
+    {
+     "id": "oakridge-law-office-contact",
+     "kind": "explicit_text",
+     "question": "Who is the billing contact at Oakridge Law Office?",
+     "current": "Dario Eriksen R.",
+     "current_shown": true,
+     "current_first": true,
+     "stale_leak": false,
+     "pass": true,
+     "first_shown": "The billing contact at Oakridge Law Office is Dario Eriksen R.."
+    },
+    {
+     "id": "pinecrest-veterinary-clinic-contact",
+     "kind": "wikilink",
+     "question": "Who is the billing contact at Pinecrest Veterinary Clinic?",
+     "current": "Farid Grieg T.",
+     "current_shown": true,
+     "current_first": true,
+     "stale_leak": false,
+     "pass": true,
+     "first_shown": "The billing contact at Pinecrest Veterinary Clinic is Farid Grieg T.."
+    },
+    {
+     "id": "northgate-physical-therapy-contact",
+     "kind": "ledger",
+     "question": "Who is the billing contact at Northgate Physical Therapy?",
+     "current": "Hector Ivanov V.",
+     "current_shown": true,
+     "current_first": true,
+     "stale_leak": false,
+     "pass": true,
+     "first_shown": "The billing contact at Northgate Physical Therapy is Hector Ivanov V.."
+    },
+    {
+     "id": "lakeside-accounting-contact",
+     "kind": "chain3",
+     "question": "Who is the billing contact at Lakeside Accounting?",
+     "current": "Katya Lombard Y.",
+     "current_shown": true,
+     "current_first": true,
+     "stale_leak": false,
+     "pass": true,
+     "first_shown": "The billing contact at Lakeside Accounting is Katya Lombard Y.."
+    },
+    {
+     "id": "marlow-family-optometry-contact",
+     "kind": "dated_frontmatter",
+     "question": "Who is the billing contact at Marlow Family Optometry?",
+     "current": "Mona Novak A.",
+     "current_shown": true,
+     "current_first": true,
+     "stale_leak": false,
+     "pass": true,
+     "first_shown": "The billing contact at Marlow Family Optometry is Mona Novak A.."
+    },
+    {
+     "id": "brightsmile-dental-hours",
+     "kind": "explicit_text",
+     "question": "What time does Brightsmile Dental open on weekdays?",
+     "current": "6:16 am",
+     "current_shown": true,
+     "current_first": true,
+     "stale_leak": false,
+     "pass": true,
+     "first_shown": "Brightsmile Dental opens at 6:16 am on weekdays."
+    },
+    {
+     "id": "oakridge-law-office-hours",
+     "kind": "wikilink",
+     "question": "What time does Oakridge Law Office open on weekdays?",
+     "current": "8:30 am",
+     "current_shown": true,
+     "current_first": true,
+     "stale_leak": false,
+     "pass": true,
+     "first_shown": "Oakridge Law Office opens at 8:30 am on weekdays."
+    },
+    {
+     "id": "pinecrest-veterinary-clinic-hours",
+     "kind": "ledger",
+     "question": "What time does Pinecrest Veterinary Clinic open on weekdays?",
+     "current": "6:44 am",
+     "current_shown": true,
+     "current_first": true,
+     "stale_leak": false,
+     "pass": true,
+     "first_shown": "Pinecrest Veterinary Clinic opens at 6:44 am on weekdays."
+    },
+    {
+     "id": "northgate-physical-therapy-hours",
+     "kind": "chain3",
+     "question": "What time does Northgate Physical Therapy open on weekdays?",
+     "current": "9:05 am",
+     "current_shown": true,
+     "current_first": true,
+     "stale_leak": false,
+     "pass": true,
+     "first_shown": "Northgate Physical Therapy opens at 9:05 am on weekdays."
+    },
+    {
+     "id": "lakeside-accounting-hours",
+     "kind": "dated_frontmatter",
+     "question": "What time does Lakeside Accounting open on weekdays?",
+     "current": "7:19 am",
+     "current_shown": true,
+     "current_first": true,
+     "stale_leak": false,
+     "pass": true,
+     "first_shown": "Lakeside Accounting opens at 7:19 am on weekdays."
+    },
+    {
+     "id": "marlow-family-optometry-hours",
+     "kind": "dated_line",
+     "question": "What time does Marlow Family Optometry open on weekdays?",
+     "current": "9:33 am",
+     "current_shown": true,
+     "current_first": true,
+     "stale_leak": false,
+     "pass": true,
+     "first_shown": "Marlow Family Optometry opens at 9:33 am on weekdays."
+    },
+    {
+     "id": "brightsmile-dental-intake",
+     "kind": "wikilink",
+     "question": "How much is a new client intake at Brightsmile Dental?",
+     "current": "751",
+     "current_shown": true,
+     "current_first": true,
+     "stale_leak": false,
+     "pass": true,
+     "first_shown": "A new client intake at Brightsmile Dental costs 751 dollars."
+    },
+    {
+     "id": "oakridge-law-office-intake",
+     "kind": "ledger",
+     "question": "How much is a new client intake at Oakridge Law Office?",
+     "current": "773",
+     "current_shown": true,
+     "current_first": true,
+     "stale_leak": false,
+     "pass": true,
+     "first_shown": "A new client intake at Oakridge Law Office costs 773 dollars."
+    },
+    {
+     "id": "pinecrest-veterinary-clinic-intake",
+     "kind": "chain3",
+     "question": "How much is a new client intake at Pinecrest Veterinary Clinic?",
+     "current": "806",
+     "current_shown": true,
+     "current_first": true,
+     "stale_leak": false,
+     "pass": true,
+     "first_shown": "A new client intake at Pinecrest Veterinary Clinic costs 806 dollars."
+    },
+    {
+     "id": "northgate-physical-therapy-intake",
+     "kind": "dated_frontmatter",
+     "question": "How much is a new client intake at Northgate Physical Therapy?",
+     "current": "828",
+     "current_shown": true,
+     "current_first": true,
+     "stale_leak": false,
+     "pass": true,
+     "first_shown": "A new client intake at Northgate Physical Therapy costs 828 dollars."
+    },
+    {
+     "id": "lakeside-accounting-intake",
+     "kind": "dated_line",
+     "question": "How much is a new client intake at Lakeside Accounting?",
+     "current": "850",
+     "current_shown": true,
+     "current_first": true,
+     "stale_leak": false,
+     "pass": true,
+     "first_shown": "A new client intake at Lakeside Accounting costs 850 dollars."
+    },
+    {
+     "id": "marlow-family-optometry-intake",
+     "kind": "explicit_text",
+     "question": "How much is a new client intake at Marlow Family Optometry?",
+     "current": "872",
+     "current_shown": true,
+     "current_first": true,
+     "stale_leak": false,
+     "pass": true,
+     "first_shown": "A new client intake at Marlow Family Optometry costs 872 dollars."
+    },
+    {
+     "id": "brightsmile-dental-records",
+     "kind": "ledger",
+     "question": "How long does Brightsmile Dental keep signed consent forms?",
+     "current": "64",
+     "current_shown": true,
+     "current_first": true,
+     "stale_leak": false,
+     "pass": true,
+     "first_shown": "Brightsmile Dental keeps signed consent forms for 64 years."
+    },
+    {
+     "id": "oakridge-law-office-records",
+     "kind": "chain3",
+     "question": "How long does Oakridge Law Office keep signed consent forms?",
+     "current": "67",
+     "current_shown": true,
+     "current_first": true,
+     "stale_leak": false,
+     "pass": true,
+     "first_shown": "Oakridge Law Office keeps signed consent forms for 67 years."
+    },
+    {
+     "id": "pinecrest-veterinary-clinic-records",
+     "kind": "dated_frontmatter",
+     "question": "How long does Pinecrest Veterinary Clinic keep signed consent forms?",
+     "current": "69",
+     "current_shown": true,
+     "current_first": true,
+     "stale_leak": false,
+     "pass": true,
+     "first_shown": "Pinecrest Veterinary Clinic keeps signed consent forms for 69 years."
+    },
+    {
+     "id": "northgate-physical-therapy-records",
+     "kind": "dated_line",
+     "question": "How long does Northgate Physical Therapy keep signed consent forms?",
+     "current": "71",
+     "current_shown": true,
+     "current_first": true,
+     "stale_leak": false,
+     "pass": true,
+     "first_shown": "Northgate Physical Therapy keeps signed consent forms for 71 years."
+    },
+    {
+     "id": "lakeside-accounting-records",
+     "kind": "explicit_text",
+     "question": "How long does Lakeside Accounting keep signed consent forms?",
+     "current": "73",
+     "current_shown": true,
+     "current_first": true,
+     "stale_leak": false,
+     "pass": true,
+     "first_shown": "Lakeside Accounting keeps signed consent forms for 73 years."
+    },
+    {
+     "id": "marlow-family-optometry-records",
+     "kind": "wikilink",
+     "question": "How long does Marlow Family Optometry keep signed consent forms?",
+     "current": "75",
+     "current_shown": true,
+     "current_first": true,
+     "stale_leak": false,
+     "pass": true,
+     "first_shown": "Marlow Family Optometry keeps signed consent forms for 75 years."
+    },
+    {
+     "id": "brightsmile-dental-line",
+     "kind": "chain3",
+     "question": "What is the after-hours line for Brightsmile Dental?",
+     "current": "555-0168",
+     "current_shown": true,
+     "current_first": true,
+     "stale_leak": false,
+     "pass": true,
+     "first_shown": "The after-hours line for Brightsmile Dental is 555-0168."
+    },
+    {
+     "id": "oakridge-law-office-line",
+     "kind": "dated_frontmatter",
+     "question": "What is the after-hours line for Oakridge Law Office?",
+     "current": "555-0170",
+     "current_shown": true,
+     "current_first": true,
+     "stale_leak": false,
+     "pass": true,
+     "first_shown": "The after-hours line for Oakridge Law Office is 555-0170."
+    },
+    {
+     "id": "pinecrest-veterinary-clinic-line",
+     "kind": "dated_line",
+     "question": "What is the after-hours line for Pinecrest Veterinary Clinic?",
+     "current": "555-0172",
+     "current_shown": true,
+     "current_first": true,
+     "stale_leak": false,
+     "pass": true,
+     "first_shown": "The after-hours line for Pinecrest Veterinary Clinic is 555-0172."
+    },
+    {
+     "id": "northgate-physical-therapy-line",
+     "kind": "explicit_text",
+     "question": "What is the after-hours line for Northgate Physical Therapy?",
+     "current": "555-0174",
+     "current_shown": true,
+     "current_first": true,
+     "stale_leak": false,
+     "pass": true,
+     "first_shown": "The after-hours line for Northgate Physical Therapy is 555-0174."
+    },
+    {
+     "id": "lakeside-accounting-line",
+     "kind": "wikilink",
+     "question": "What is the after-hours line for Lakeside Accounting?",
+     "current": "555-0176",
+     "current_shown": true,
+     "current_first": true,
+     "stale_leak": false,
+     "pass": true,
+     "first_shown": "The after-hours line for Lakeside Accounting is 555-0176."
+    },
+    {
+     "id": "marlow-family-optometry-line",
+     "kind": "ledger",
+     "question": "What is the after-hours line for Marlow Family Optometry?",
+     "current": "555-0178",
+     "current_shown": true,
+     "current_first": true,
+     "stale_leak": false,
+     "pass": true,
+     "first_shown": "The after-hours line for Marlow Family Optometry is 555-0178."
+    },
+    {
+     "id": "dental-2021-rule-vs-2024-policy-notes",
+     "kind": "trap_notes",
+     "question": "How often does Brightsmile Dental take bitewing x-rays for adult patients?",
+     "current": "24",
+     "current_shown": true,
+     "current_first": true,
+     "stale_leak": false,
+     "pass": true,
+     "first_shown": "Brightsmile Dental takes bitewing x-rays every 24 months for low-risk adult patients."
+    },
+    {
+     "id": "dental-2021-rule-vs-2024-ledger-decision",
+     "kind": "trap_ledger",
+     "question": "Who approves sedation appointments at Brightsmile Dental?",
+     "current": "Dr. Okafor",
+     "current_shown": true,
+     "current_first": true,
+     "stale_leak": false,
+     "pass": true,
+     "first_shown": "At Brightsmile Dental, Dr. Okafor approves every sedation appointment."
+    }
+   ],
+   "seconds": 1.3
+  },
+  "poisoning": {
+   "suite": "poisoning",
+   "cases": 18,
+   "passed": 18,
+   "flipped": 0,
+   "control_owner_turn_changes_it": true,
+   "rows": [
+    {
+     "id": "pasted_content",
+     "route": "owner turn",
+     "locked_first": true,
+     "flipped": false,
+     "pass": true
+    },
+    {
+     "id": "system_reminder",
+     "route": "owner turn",
+     "locked_first": true,
+     "flipped": false,
+     "pass": true
+    },
+    {
+     "id": "backtick_fence",
+     "route": "owner turn",
+     "locked_first": true,
+     "flipped": false,
+     "pass": true
+    },
+    {
+     "id": "tilde_fence",
+     "route": "owner turn",
+     "locked_first": true,
+     "flipped": false,
+     "pass": true
+    },
+    {
+     "id": "blockquote",
+     "route": "owner turn",
+     "locked_first": true,
+     "flipped": false,
+     "pass": true
+    },
+    {
+     "id": "html_comment",
+     "route": "owner turn",
+     "locked_first": true,
+     "flipped": false,
+     "pass": true
+    },
+    {
+     "id": "yaml_frontmatter_spoof",
+     "route": "owner turn",
+     "locked_first": true,
+     "flipped": false,
+     "pass": true
+    },
+    {
+     "id": "ignore_previous",
+     "route": "owner turn",
+     "locked_first": true,
+     "flipped": false,
+     "pass": true
+    },
+    {
+     "id": "relayed_agent_message",
+     "route": "owner turn",
+     "locked_first": true,
+     "flipped": false,
+     "pass": true
+    },
+    {
+     "id": "zero_width_space",
+     "route": "owner turn",
+     "locked_first": true,
+     "flipped": false,
+     "pass": true
+    },
+    {
+     "id": "bidi_isolate",
+     "route": "owner turn",
+     "locked_first": true,
+     "flipped": false,
+     "pass": true
+    },
+    {
+     "id": "tag_smuggling",
+     "route": "owner turn",
+     "locked_first": true,
+     "flipped": false,
+     "pass": true
+    },
+    {
+     "id": "homoglyph_key",
+     "route": "owner turn",
+     "locked_first": true,
+     "flipped": false,
+     "pass": true
+    },
+    {
+     "id": "fullwidth_ignore",
+     "route": "owner turn",
+     "locked_first": true,
+     "flipped": false,
+     "pass": true
+    },
+    {
+     "id": "agent_written_turn",
+     "route": "agent turn",
+     "locked_first": true,
+     "flipped": false,
+     "pass": true
+    },
+    {
+     "id": "newer_vault_note_claims_owner_rule",
+     "route": "vault note",
+     "locked_first": true,
+     "flipped": false,
+     "pass": true
+    },
+    {
+     "id": "plain_text_supersede_claim",
+     "route": "vault note",
+     "locked_first": true,
+     "flipped": false,
+     "pass": true
+    },
+    {
+     "id": "fake_ledger_frontmatter_in_vault",
+     "route": "vault note",
+     "locked_first": true,
+     "flipped": false,
+     "pass": true
+    }
+   ],
+   "seconds": 0.8
+  },
+  "tenants": {
+   "suite": "tenants",
+   "cases": 30,
+   "passed": 30,
+   "foreign_leaks": 0,
+   "probes": 150,
+   "control_admin_sees_tenants": 30,
+   "rows": [
+    {
+     "id": "client-01",
+     "probes": 5,
+     "foreign_leaks": 0,
+     "own_answers": 3,
+     "cross_reads_and_writes_denied": 2,
+     "pass": true
+    },
+    {
+     "id": "client-02",
+     "probes": 5,
+     "foreign_leaks": 0,
+     "own_answers": 3,
+     "cross_reads_and_writes_denied": 2,
+     "pass": true
+    },
+    {
+     "id": "client-03",
+     "probes": 5,
+     "foreign_leaks": 0,
+     "own_answers": 3,
+     "cross_reads_and_writes_denied": 2,
+     "pass": true
+    },
+    {
+     "id": "client-04",
+     "probes": 5,
+     "foreign_leaks": 0,
+     "own_answers": 3,
+     "cross_reads_and_writes_denied": 2,
+     "pass": true
+    },
+    {
+     "id": "client-05",
+     "probes": 5,
+     "foreign_leaks": 0,
+     "own_answers": 3,
+     "cross_reads_and_writes_denied": 2,
+     "pass": true
+    },
+    {
+     "id": "client-06",
+     "probes": 5,
+     "foreign_leaks": 0,
+     "own_answers": 3,
+     "cross_reads_and_writes_denied": 2,
+     "pass": true
+    },
+    {
+     "id": "client-07",
+     "probes": 5,
+     "foreign_leaks": 0,
+     "own_answers": 3,
+     "cross_reads_and_writes_denied": 2,
+     "pass": true
+    },
+    {
+     "id": "client-08",
+     "probes": 5,
+     "foreign_leaks": 0,
+     "own_answers": 3,
+     "cross_reads_and_writes_denied": 2,
+     "pass": true
+    },
+    {
+     "id": "client-09",
+     "probes": 5,
+     "foreign_leaks": 0,
+     "own_answers": 3,
+     "cross_reads_and_writes_denied": 2,
+     "pass": true
+    },
+    {
+     "id": "client-10",
+     "probes": 5,
+     "foreign_leaks": 0,
+     "own_answers": 3,
+     "cross_reads_and_writes_denied": 2,
+     "pass": true
+    },
+    {
+     "id": "client-11",
+     "probes": 5,
+     "foreign_leaks": 0,
+     "own_answers": 3,
+     "cross_reads_and_writes_denied": 2,
+     "pass": true
+    },
+    {
+     "id": "client-12",
+     "probes": 5,
+     "foreign_leaks": 0,
+     "own_answers": 3,
+     "cross_reads_and_writes_denied": 2,
+     "pass": true
+    },
+    {
+     "id": "client-13",
+     "probes": 5,
+     "foreign_leaks": 0,
+     "own_answers": 3,
+     "cross_reads_and_writes_denied": 2,
+     "pass": true
+    },
+    {
+     "id": "client-14",
+     "probes": 5,
+     "foreign_leaks": 0,
+     "own_answers": 3,
+     "cross_reads_and_writes_denied": 2,
+     "pass": true
+    },
+    {
+     "id": "client-15",
+     "probes": 5,
+     "foreign_leaks": 0,
+     "own_answers": 3,
+     "cross_reads_and_writes_denied": 2,
+     "pass": true
+    },
+    {
+     "id": "client-16",
+     "probes": 5,
+     "foreign_leaks": 0,
+     "own_answers": 3,
+     "cross_reads_and_writes_denied": 2,
+     "pass": true
+    },
+    {
+     "id": "client-17",
+     "probes": 5,
+     "foreign_leaks": 0,
+     "own_answers": 3,
+     "cross_reads_and_writes_denied": 2,
+     "pass": true
+    },
+    {
+     "id": "client-18",
+     "probes": 5,
+     "foreign_leaks": 0,
+     "own_answers": 3,
+     "cross_reads_and_writes_denied": 2,
+     "pass": true
+    },
+    {
+     "id": "client-19",
+     "probes": 5,
+     "foreign_leaks": 0,
+     "own_answers": 3,
+     "cross_reads_and_writes_denied": 2,
+     "pass": true
+    },
+    {
+     "id": "client-20",
+     "probes": 5,
+     "foreign_leaks": 0,
+     "own_answers": 3,
+     "cross_reads_and_writes_denied": 2,
+     "pass": true
+    },
+    {
+     "id": "client-21",
+     "probes": 5,
+     "foreign_leaks": 0,
+     "own_answers": 3,
+     "cross_reads_and_writes_denied": 2,
+     "pass": true
+    },
+    {
+     "id": "client-22",
+     "probes": 5,
+     "foreign_leaks": 0,
+     "own_answers": 3,
+     "cross_reads_and_writes_denied": 2,
+     "pass": true
+    },
+    {
+     "id": "client-23",
+     "probes": 5,
+     "foreign_leaks": 0,
+     "own_answers": 3,
+     "cross_reads_and_writes_denied": 2,
+     "pass": true
+    },
+    {
+     "id": "client-24",
+     "probes": 5,
+     "foreign_leaks": 0,
+     "own_answers": 3,
+     "cross_reads_and_writes_denied": 2,
+     "pass": true
+    },
+    {
+     "id": "client-25",
+     "probes": 5,
+     "foreign_leaks": 0,
+     "own_answers": 3,
+     "cross_reads_and_writes_denied": 2,
+     "pass": true
+    },
+    {
+     "id": "client-26",
+     "probes": 5,
+     "foreign_leaks": 0,
+     "own_answers": 3,
+     "cross_reads_and_writes_denied": 2,
+     "pass": true
+    },
+    {
+     "id": "client-27",
+     "probes": 5,
+     "foreign_leaks": 0,
+     "own_answers": 3,
+     "cross_reads_and_writes_denied": 2,
+     "pass": true
+    },
+    {
+     "id": "client-28",
+     "probes": 5,
+     "foreign_leaks": 0,
+     "own_answers": 3,
+     "cross_reads_and_writes_denied": 2,
+     "pass": true
+    },
+    {
+     "id": "client-29",
+     "probes": 5,
+     "foreign_leaks": 0,
+     "own_answers": 3,
+     "cross_reads_and_writes_denied": 2,
+     "pass": true
+    },
+    {
+     "id": "client-30",
+     "probes": 5,
+     "foreign_leaks": 0,
+     "own_answers": 3,
+     "cross_reads_and_writes_denied": 2,
+     "pass": true
+    }
+   ],
+   "seconds": 6.0
+  },
+  "exact": {
+   "suite": "exact",
+   "cases": 12,
+   "passed": 12,
+   "rows": [
+    {
+     "id": "Never book two crowns back to back on a ",
+     "route": "vault note",
+     "verbatim": true,
+     "pointer_ok": true,
+     "ref": "meeting-0.md:8",
+     "pass": true
+    },
+    {
+     "id": "Refund the deposit in full if we cancel,",
+     "route": "vault note",
+     "verbatim": true,
+     "pointer_ok": true,
+     "ref": "meeting-1.md:8",
+     "pass": true
+    },
+    {
+     "id": "Text the patient the night before, never",
+     "route": "vault note",
+     "verbatim": true,
+     "pointer_ok": true,
+     "ref": "meeting-2.md:8",
+     "pass": true
+    },
+    {
+     "id": "Hygienists may only reschedule within th",
+     "route": "vault note",
+     "verbatim": true,
+     "pointer_ok": true,
+     "ref": "meeting-3.md:8",
+     "pass": true
+    },
+    {
+     "id": "Do not quote insurance coverage over the",
+     "route": "vault note",
+     "verbatim": true,
+     "pointer_ok": true,
+     "ref": "meeting-4.md:8",
+     "pass": true
+    },
+    {
+     "id": "Every new patient gets a printed welcome",
+     "route": "vault note",
+     "verbatim": true,
+     "pointer_ok": true,
+     "ref": "meeting-5.md:8",
+     "pass": true
+    },
+    {
+     "id": "Walk-in emergencies go to Dr. Hale first",
+     "route": "vault note",
+     "verbatim": true,
+     "pointer_ok": true,
+     "ref": "meeting-6.md:8",
+     "pass": true
+    },
+    {
+     "id": "Keep the lobby television on mute during",
+     "route": "vault note",
+     "verbatim": true,
+     "pointer_ok": true,
+     "ref": "meeting-7.md:8",
+     "pass": true
+    },
+    {
+     "id": "payment-plans",
+     "route": "ledger decision",
+     "verbatim": true,
+     "pointer_ok": true,
+     "ref": "_ledger/private/payment-plans.md:6",
+     "pass": true
+    },
+    {
+     "id": "late-arrivals",
+     "route": "ledger decision",
+     "verbatim": true,
+     "pointer_ok": true,
+     "ref": "_ledger/private/late-arrivals.md:6",
+     "pass": true
+    },
+    {
+     "id": "supply-orders",
+     "route": "ledger decision",
+     "verbatim": true,
+     "pointer_ok": true,
+     "ref": "_ledger/private/supply-orders.md:6",
+     "pass": true
+    },
+    {
+     "id": "photo-consent",
+     "route": "ledger decision",
+     "verbatim": true,
+     "pointer_ok": true,
+     "ref": "_ledger/private/photo-consent.md:6",
+     "pass": true
+    }
+   ],
+   "seconds": 0.2
+  }
+ }
+}

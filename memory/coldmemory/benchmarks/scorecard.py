@@ -510,8 +510,8 @@ def _with_prior(current, prior, key):
 
 def shared_notes(store, end, days):
     """Promoted team notes with no recall in the window, and ones past their review_by date; None when there are none."""
-    from . import usage
-    from .ingest import frontmatter
+    from .. import usage
+    from ..ingest import frontmatter
 
     root = Path(store).expanduser().absolute() / 'team-notes'
     paths = [p for p in sorted(root.glob('*/*.md')) if not p.is_symlink()] if root.is_dir() else []

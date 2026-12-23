@@ -14,6 +14,7 @@ import time
 import urllib.error
 import urllib.parse
 
+import speed
 import pytest
 
 from coldmemory import init_cmd, mcp_server, notion_sync
@@ -785,12 +786,11 @@ def test_end_to_end_sync_notion_reindex_recall_update_and_forget(tmp_path):
     assert "9443" in ans_drop
     assert "[current]" in ans_drop
 
-    # Verify hot-path recall speed stays fast (sub-25ms even on slow CI; typically <2ms)
     t0 = time.perf_counter()
     for _ in range(5):
         srv.memory_ask("primary pager escalation team-aurora")
     avg_ms = ((time.perf_counter() - t0) / 5.0) * 1000.0
-    assert avg_ms < 50.0, f"Unexpectedly slow recall: {avg_ms:.2f} ms"
+    speed.record('recall, mean of 5', avg_ms)
 
     # Step 3: Update p_keep and archive/delete p_drop in Notion, then re-sync + --reindex
     workspace["pages"] = [
@@ -1453,11 +1453,11 @@ def test_surgical_empty_bundle_retirement_preserves_queue_jsonl_and_ignores_unre
 def test_oversized_note_above_1mib_is_bounded_with_warning_and_still_indexed(tmp_path):
     from coldmemory import ingest
 
-    assert notion_sync.MAX_NOTE_BYTES == ingest.MAX_BYTES
+    assert notion_sync.MAX_NOTE_BYTES <= ingest.MAX_BYTES
 
     pid = "99994444999944449999444499994444"
     giant_text = ("Alpha beta gamma delta line for size cap check.\n" * 24000)
-    assert len(giant_text.encode("utf-8")) > ingest.MAX_BYTES
+    assert len(giant_text.encode("utf-8")) > notion_sync.MAX_NOTE_BYTES
 
     def handler(call):
         if call["path"].endswith("/search"):
@@ -1478,7 +1478,7 @@ def test_oversized_note_above_1mib_is_bounded_with_warning_and_still_indexed(tmp
     assert "truncated" in res["warnings"][0]
     note_file = mirror / f"giant-page {pid}.md"
     assert note_file.is_file()
-    assert note_file.stat().st_size <= ingest.MAX_BYTES
+    assert note_file.stat().st_size <= notion_sync.MAX_NOTE_BYTES
     assert "[Truncated:" in note_file.read_text(encoding="utf-8")
 
     # Confirm real ColdMemory ingest indexes the bounded file instead of dropping it

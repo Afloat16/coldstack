@@ -22,8 +22,8 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import ledger, owner_memory, push, redact, usage, watch_socket
-from .hook_cmd import _scope_allowed, default_store
+from .. import ledger, owner_memory, push, redact, usage, watch_socket
+from ..hook_cmd import _scope_allowed, default_store
 
 PROVIDERS = ("antigravity", "claude", "codex")
 CLIENTS = (*PROVIDERS, "cursor")
@@ -333,7 +333,7 @@ def _env_without_git():
 
 
 def _hook_env(state):
-    root = str(Path(__file__).resolve().parent.parent)
+    root = str(Path(__file__).resolve().parents[2])
     env = {**_env_without_git(), "XDG_STATE_HOME": str(state), "COLDMEMORY_NO_USAGE_LOG": "1",
            "PYTHONPATH": os.pathsep.join(filter(None, [root, os.environ.get("PYTHONPATH")]))}
     for name in ("COLDMEMORY_USAGE_LOG", "COLDMEMORY_INDEX_CACHE", "COLDMEMORY_NOTE_CACHE"):
@@ -344,7 +344,7 @@ def _hook_env(state):
 def _run_hook(store, provider, event, state, *, scope="private", max_tokens=MAX_TOKENS, capture=False,
               deadline=None, trust_keys=()):
     """One `coldmemory hook` process as one provider calls it; returns (packet, milliseconds)."""
-    fast = Path(__file__).with_name('fast_hook.py')
+    fast = Path(__file__).resolve().parents[1] / 'fast_hook.py'
     command = [sys.executable, '-I', '-S', str(fast)] if fast.is_file() else [sys.executable, '-m', 'coldmemory', 'hook']
     argv = [*command, "--store", str(store), "--scope", scope,
             "--max-tokens", str(max_tokens)]
@@ -536,7 +536,7 @@ def _commit(repo, name, text, subject):
     (repo / name).parent.mkdir(parents=True, exist_ok=True)
     (repo / name).write_text(text, encoding="utf-8")
     for argv in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", subject]):
-        _checked(["git", "-C", str(repo), *argv], env=env)
+        _checked(["git", "-C", str(repo), "-c", "maintenance.auto=false", *argv], env=env)
 
 
 def grade_fresh(packets, expect, *, max_tokens=MAX_TOKENS):

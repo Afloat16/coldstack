@@ -1,5 +1,5 @@
 === OpenBot Stage-3 + ColdMemory Stage-2 Live Pre-Turn Hook Transcript ===
-Revisions: coldmemory-private main@a410c9c | OpenBot local-demo/coldmemory-preturn-hook@97b5ff32e (base 7c3a9f4f6)
+Revisions: pre-release build a410c9c | OpenBot local-demo/coldmemory-preturn-hook@97b5ff32e (base 7c3a9f4f6)
 Workspace: 100% synthetic (Aurora Billing + 50 Obsidian notes + 20 hot billing decoys + 3,520 distinct threads)
 Hook timeout: 50 ms default / 100 ms max (live transcript captured via wrapper at 100 ms)
 Hook command: python3 -I -S <coldmemory>/fast_hook.py --store <synthetic-store> --max-tokens 480 --no-capture

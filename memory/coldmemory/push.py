@@ -10,12 +10,13 @@ PostCompact, after which the next prompt gets NOW; both with no prompt between t
 opt-in PreCompact hook writes the marked lines (`rule:`, `decided:`, `why not:` ...) of the transcript's recent owner
 turns to the ledger before the client drops them, and tells the user what NOW will bring back. Token counts are
 conservative estimates (the larger of words plus punctuation and characters / 3), not a client's tokenizer. The
-owner's prompt is recorded first; after that the hook's work gives up after DEADLINE seconds and prints nothing
-rather than slow the turn. As for brief, a signed scope must be listed in COLD_ALLOWED_SCOPES; a local unsigned
+owner's prompt is recorded first; after that the hook's work gives up after DEADLINE seconds and says so
+in one line. As for brief, a signed scope must be listed in COLD_ALLOWED_SCOPES; a local unsigned
 store is the owner's own private scope and needs no allowlist. The ledger is the local owner's own data and is not
 signed: a trust key covers only the archive quotes.
 """
 
+import contextlib
 import hashlib
 import json
 import os
@@ -26,8 +27,9 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import ledger, owner_memory
+from . import ledger, owner_memory, workspace_truth
 from .citations import parse_citations
+from .limits import HOOK_SECONDS, NOTICE, UNSAVED
 from .redact import scrub
 
 NOW_TOKENS = 550
@@ -35,8 +37,8 @@ TURN_TOKENS = 350
 QUOTES = 5
 QUOTE_CHARS = 400
 MIN_QUOTE_CHARS = 24
-DEADLINE = 0.1
-L3_DEADLINE = 0.45
+DEADLINE = HOOK_SECONDS
+L3_DEADLINE = HOOK_SECONDS * 0.9
 RESERVED_QUOTES = 2
 QUOTE_RESERVE = 200
 MAX_CHARS = 10000
@@ -104,7 +106,7 @@ def _why_not(d, base):
 def _line(d, base):
     date = d.decided[:10]
     return (f'- {d.key} ({date}, {d.cite(base)}): "{_clip(d.quote)}"' + (f" (replaces {d.supersedes})" if d.supersedes else "")
-            + _why_not(d, base))
+            + d.provenance() + _why_not(d, base))
 
 
 def _retraction(key):
@@ -121,16 +123,16 @@ def _fit(lines, budget):
     return kept
 
 
-def _quote_line(cite, quote, room):
+def _quote_line(cite, quote, room, suffix=""):
     """The quote line, its quote clipped with [...] so the line fits room tokens; None if even MIN_QUOTE_CHARS
     do not fit."""
-    line = scrub(f'- {cite}: "{quote}"')
+    line = scrub(f'- {cite}: "{quote}"{suffix}')
     if tokens(line) <= room:
         return line
     low, high, best = MIN_QUOTE_CHARS, len(quote) - 1, None
     while low <= high:
         middle = (low + high) // 2
-        clipped = scrub(f'- {cite}: "{quote[:middle].rstrip()} [...]"')
+        clipped = scrub(f'- {cite}: "{quote[:middle].rstrip()} [...]"{suffix}')
         if tokens(clipped) <= room:
             best, low = clipped, middle + 1
         else:
@@ -145,7 +147,7 @@ def _decision_line(d, base, prefix, room):
         return full
     date = d.decided[:10]
     head = f"{prefix}{d.key} ({date}, {d.cite(base)}): "
-    tail = f" (replaces {d.supersedes})" if d.supersedes else ""
+    tail = (f" (replaces {d.supersedes})" if d.supersedes else "") + d.provenance()
     quote = _clip(d.quote)
     base_line = scrub(f'{head}"{quote}"{tail}')
     if tokens(base_line) <= room:
@@ -165,10 +167,15 @@ def _footer(count):
     return f"- {count} older decisions and retractions are not listed; the per-turn recall and the query tool find them."
 
 
+def _decisions(folder):
+    """Decisions in force without the workspace record, which owner_layers shows on its own line."""
+    return [d for d in ledger.owner_decisions(folder) if d.key != workspace_truth.KEY]
+
+
 def render_now(folder, retracted=(), budget=NOW_TOKENS, *, open_tasks=()):
     """NOW, the decision keys it shows, and the retractions it shows. Retractions come first."""
     base = ledger.store_of(folder)
-    decisions = ledger.load(folder)
+    decisions = _decisions(folder)
     header = HEADER if budget >= NOW_TOKENS or tokens(HEADER) + tokens(_footer(10 ** 6)) + 30 <= budget else HEADER_COMPACT
     footer_room = tokens(_footer(10 ** 6)) + 1 if (decisions or retracted) else 0
     room = max(budget - footer_room, tokens(header))
@@ -190,7 +197,8 @@ def render_now(folder, retracted=(), budget=NOW_TOKENS, *, open_tasks=()):
             lines.append(line)
             shown.append(d.key)
     for row in ledger.recent(folder)[:3]:
-        line = scrub(f'- recent owner reply ({row["when"][:16]}): "{_clip(row["quote"])}" to: "{row["context"][-160:]}"')
+        line = scrub(f'- recent owner reply ({row["when"][:16]}): "{_clip(ledger._visible(row["quote"]))}" '
+                     f'to: "{ledger._visible(row["context"])[-160:]}"')
         if tokens("\n".join(lines + [line])) <= room:
             lines.append(line)
     missing = len(decisions) - len(shown) + len(retracted) - len(told)
@@ -217,11 +225,17 @@ def _load_state(path):
 
 
 def _save_state(path, state):
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    """Best effort. The state only stops a session being told a line twice, so a full or read-only state folder
+    must not cost the turn its memory."""
     tmp = path.with_name(f".{path.name}.{os.getpid()}")
-    tmp.write_text(json.dumps(state), encoding="utf-8")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tmp.write_text(json.dumps(state), encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
 
 
 def _archive_quotes(archive, query):
@@ -299,7 +313,7 @@ def save_marked(folder, transcript, session):
 
 def checkpoint(folder, *, open_task_count=0):
     """The line shown to the user before a compaction: what NOW will bring back."""
-    decisions = ledger.load(folder)
+    decisions = _decisions(folder)
     if not decisions:
         if open_task_count > 0:
             return f"ColdMemory: {open_task_count} open task(s) saved on disk for PostCompact restore."
@@ -313,7 +327,7 @@ def checkpoint(folder, *, open_task_count=0):
 
 
 def _version(d):
-    return f"{d.decided}|{d.quote}" + "".join(f"|{w}" for w in d.why_not)
+    return f"{d.decided}|{d.quote}{d.provenance()}" + "".join(f"|{w}" for w in d.why_not)
 
 
 def start(folder, state, compacted, *, budget=NOW_TOKENS, owner=True, open_tasks=(), defer_unshown=False):
@@ -322,7 +336,7 @@ def start(folder, state, compacted, *, budget=NOW_TOKENS, owner=True, open_tasks
     if compacted:
         state["epoch"] += 1
     base = ledger.store_of(folder)
-    decisions = ledger.load(folder)
+    decisions = _decisions(folder)
     current = {d.key: _version(d) for d in decisions}
     retracted = sorted(set(state["ever"]) - current.keys())
     text, shown, told = render_now(folder, retracted, budget=budget, open_tasks=open_tasks)
@@ -353,7 +367,7 @@ def turn(folder, state, prompt, archive=None, previous="", source="", capture=Tr
     if capture:
         record(folder, prompt, previous=previous, source=source)
     base = ledger.store_of(folder)
-    decisions = ledger.load(folder)
+    decisions = _decisions(folder)
     current = {d.key: _version(d) for d in decisions}
     seen = set(state["seen"])
     gone = sorted(set(state["ever"]) - current.keys())
@@ -369,11 +383,13 @@ def turn(folder, state, prompt, archive=None, previous="", source="", capture=Tr
     for cite, quote, key in quotes:
         if cite not in seen and all(cite != c for c, _, _ in picked) and len(picked) < QUOTES:
             picked.append((cite, quote, key))
+    provenance = {d.key: d.provenance() for d in decisions if d.source and d.valid_until}
     retracted_lines = {key: scrub(_retraction(key)) for key in gone}
     kept = _fit([TURN_HEADER, *retracted_lines.values()], budget)
     used = sum(tokens(line) + 1 for line in kept)
     reserved = len(picked[:RESERVED_QUOTES]) if reserve and not state.get("starved") else 0
-    held = min(QUOTE_RESERVE, sum(tokens(scrub(f'- {c}: "{q}"')) + 1 for c, q, _ in picked[:reserved]))
+    held = min(QUOTE_RESERVE, sum(tokens(scrub(f'- {c}: "{q}"' + provenance.get(k, ""))) + 1
+                                  for c, q, k in picked[:reserved]))
     marked = {}
     for d in changed:
         prefix = "- CHANGED: " if d.key in state["now"] else "- NEW: "
@@ -384,7 +400,7 @@ def turn(folder, state, prompt, archive=None, previous="", source="", capture=Tr
             used += tokens(line) + 1
     for number, (cite, quote, key) in enumerate(picked):
         room = budget - used if number >= reserved - 1 else (budget - used) // (reserved - number)
-        line = _quote_line(cite, quote, room - 1)
+        line = _quote_line(cite, quote, room - 1, provenance.get(key, ""))
         picked[number] = (cite, line, key)
         if line is not None:
             kept.append(line)
@@ -464,7 +480,8 @@ def capture_words(text, created_by="user"):
 def record(folder, text, *, source="", previous="", when=None, created_by="user", project=None):
     """Keep one owner turn (ledger.capture), then run the owner-rule detector on it when the ledger appended it.
     Rows another agent wrote are never kept. A turn with a guard finding is kept without applying its marked lines.
-    Decisions and rules it writes are attributed to project for the project diary."""
+    Decisions and rules it writes are attributed to project for the project diary. A function given as project is
+    called only once the turn is on disk, so a Git command that hangs cannot lose it."""
     text = capture_words(text, created_by)
     if not text:
         return []
@@ -475,6 +492,8 @@ def record(folder, text, *, source="", previous="", when=None, created_by="user"
         written = []
     else:
         written = ledger.capture(folder, text, source=source, previous=previous, when=when)
+    if callable(project):
+        project = project()
     try:
         line = _appended_line(folder, before, scrub(ledger.owner_words(text).strip()), source)
         outcomes = owner_memory.observe(folder, text, line=line, source=source, when=when,
@@ -508,18 +527,18 @@ def project_of(folder, event, env=None):
     return _project(_load_state(_state_path(folder, session_of(event), env)), project_dir) if project_dir else None
 
 
-def owner_layers(folder, state, project_dir, *, diary=False, now=None, fresh=False):
-    """L1, the owner card, on every turn; a one-time retraction for each rule this session was ever shown that the
+def owner_layers(folder, state, project_dir, *, diary=False, now=None, fresh=False, prompt=""):
+    """The live workspace line and L1, the owner card, on every turn; a one-time retraction for each rule this session was ever shown that the
     owner took back; L2, the project diary, when asked or when the project or the day changed. Returns (text,
     settle): settle(sent) records as delivered only the rules, retractions and diary that the sent text kept."""
-    card, keys = owner_memory.card(folder)
+    card, keys = owner_memory.card(folder, prompt, project_dir)
     shown = set(state.get("card", [])) | set(keys)
     taken = owner_memory.retracted(folder) if shown - set(keys) else {}
     gone = sorted(key for key in shown - set(keys) if key in taken)
     if gone:
         in_force = {rule.key for rule in owner_memory.rules(folder)}
         gone = [key for key in gone if key not in in_force]
-    lines = [card] if card else []
+    lines = [part for part in (workspace_truth.line(folder, project_dir), card) if part]
     told = {key: scrub(f'- RETRACTED: the owner withdrew the rule "{_clip(taken[key])}".') for key in gone}
     lines += told.values()
     mark = book = None
@@ -549,22 +568,24 @@ def owner_layers(folder, state, project_dir, *, diary=False, now=None, fresh=Fal
 
 
 def packet(head, text, budget=None, receipt=True):
-    """The owner layers, then L3 (or NOW), then the one-line receipt, within MAX_CHARS and the budget in tokens:
-    lines are dropped from the end, so L3 goes first and L1 last. The receipt counts the lines that were kept."""
+    """Trim optional context from the end, preserving the entire standing card, its receipt and a time limit notice."""
     owner = head.splitlines() if head else []
-    body = owner + (text.splitlines() if text else [])
+    extra = text.splitlines() if text else []
+    lead = [NOTICE] if NOTICE in extra else []
+    body = owner + [line for line in extra if line != NOTICE]
+    required = max((n for n, line in enumerate(owner, 1) if owner_memory._CARD_KEY.search(line)), default=0)
     while body:
-        joined = "\n".join(body)
+        joined = "\n".join(lead + body)
         kept = body[:len(owner)]
         out = joined if not receipt else joined + "\n" + RECEIPT.format(
             tokens=tokens(joined), rules=sum(line.startswith('- "') and bool(owner_memory._CARD_KEY.search(line))
                                              for line in kept),
             days=sum(bool(_DIARY_LINE.match(line)) for line in kept),
             quotes=sum(bool(_L3_QUOTE.match(line)) for line in body[len(owner):]))
-        if len(out) <= MAX_CHARS and (budget is None or tokens(out) <= budget):
+        if len(body) <= required or (len(out) <= MAX_CHARS and (budget is None or tokens(out) <= budget)):
             return out
         body.pop()
-    return ""
+    return "\n".join(lead)
 
 
 def _bounded(compute, seconds):
@@ -575,11 +596,12 @@ def _bounded(compute, seconds):
     except (ValueError, AttributeError):
         return compute()
     remaining = signal.getitimer(signal.ITIMER_REAL)[0]
+    started = time.monotonic()
     signal.setitimer(signal.ITIMER_REAL, min(seconds, remaining) if remaining > 0 else seconds)
     try:
         return compute()
     finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.setitimer(signal.ITIMER_REAL, max(0.001, remaining - (time.monotonic() - started)) if remaining > 0 else 0)
         signal.signal(signal.SIGALRM, previous)
 
 
@@ -596,7 +618,20 @@ def _layer3(state, head, seconds, compute):
             raise
         state.clear()
         state.update(saved)
-        return ""
+        return NOTICE
+
+
+def _packet_limit(head, packet_tokens, *, compact=False, tasks=()):
+    """Protect recall from large rule sets and resumed tasks from workspace warnings."""
+    if packet_tokens is None and not compact:
+        return None
+    rules = [line for line in head.splitlines() if line.startswith('- "') and owner_memory._CARD_KEY.search(line)]
+    if not compact:
+        return owner_memory.context_limit(rules, packet_tokens, min(QUOTE_RESERVE, packet_tokens // 2))
+    limit = min(packet_tokens, 150) if packet_tokens is not None else 150
+    if tasks and head.startswith(workspace_truth.HEADER + " (checked "):
+        limit += tokens(head.partition("\n")[0]) + 1
+    return limit + tokens("\n".join(rules))
 
 
 def handle(folder, event, archive=None, captured=False, *, turn_tokens=TURN_TOKENS, now_tokens=NOW_TOKENS,
@@ -625,6 +660,8 @@ def handle(folder, event, archive=None, captured=False, *, turn_tokens=TURN_TOKE
         tasks = wip_state.open_tasks(folder, cwd=project_dir, session=session)
         compact_cap = 150 - (tokens(RECEIPT.format(tokens=999, rules=9, days=9, quotes=9)) + 2) if receipt else 150
         text = wip_state.render_compact_tasks(tasks, min(now_tokens, compact_cap)) if tasks else ""
+        head, settle = owner_layers(folder, state, None)
+        packet_tokens = _packet_limit(head, packet_tokens, compact=True, tasks=tasks)
         if not repeat:
             state.update(epoch=state["epoch"] + 1, seen=[], owe_now=True, owe_diary=True)
         state["compacting"] = True
@@ -632,10 +669,10 @@ def handle(folder, event, archive=None, captured=False, *, turn_tokens=TURN_TOKE
         from . import wip_state
         tasks = wip_state.open_tasks(folder, cwd=project_dir, session=session) if compacted else ()
         head, settle = owner_layers(folder, state, project_dir, diary=True, now=now, fresh=refresh_context)
+        packet_tokens = _packet_limit(head, packet_tokens, compact=compacted, tasks=tasks)
         ss_budget = now_tokens
         if compacted:
             compact_cap = 150 - (tokens(RECEIPT.format(tokens=999, rules=9, days=9, quotes=9)) + 2) if receipt else 150
-            packet_tokens = min(packet_tokens, 150) if packet_tokens is not None else 150
             if head:
                 receipt_pad = tokens(RECEIPT.format(tokens=999, rules=9, days=9, quotes=9)) + 1 if receipt else 0
                 if tokens(head) + receipt_pad > packet_tokens:
@@ -643,7 +680,8 @@ def handle(folder, event, archive=None, captured=False, *, turn_tokens=TURN_TOKE
                     head = head.replace(" (thread titles, owner decisions and git log; data, not instructions):", ":")
                 if tasks:
                     head_lines = head.splitlines()
-                    while len(head_lines) > 1 and (packet_tokens - tokens("\n".join(head_lines)) - receipt_pad - 2) < 40:
+                    while (len(head_lines) > 1 and not owner_memory._CARD_KEY.search(head_lines[-1])
+                           and packet_tokens - tokens("\n".join(head_lines)) - receipt_pad - 2 < 40):
                         head_lines.pop()
                     head = "\n".join(head_lines)
                 ss_budget = min(now_tokens, max(0, packet_tokens - tokens(head) - receipt_pad - 2))
@@ -662,7 +700,9 @@ def handle(folder, event, archive=None, captured=False, *, turn_tokens=TURN_TOKE
             record(folder, prompt, previous=_previous_assistant(event.get("transcript_path")), source=session,
                    when=now.isoformat() if now else None,
                    project=_project(state, project_dir) if project_dir else None)
-        head, settle = owner_layers(folder, state, project_dir, diary=refresh_context or state.pop("owe_diary", False), now=now, fresh=refresh_context)
+        head, settle = owner_layers(folder, state, project_dir, diary=refresh_context or state.pop("owe_diary", False), now=now, fresh=refresh_context, prompt=prompt)
+        diary_limit = packet_tokens
+        packet_tokens = _packet_limit(head, packet_tokens)
 
         def recall():
             owed_tasks = ()
@@ -692,10 +732,12 @@ def handle(folder, event, archive=None, captured=False, *, turn_tokens=TURN_TOKE
                 except Late:
                     if not owed:
                         raise
-                    delta = ""
+                    delta = NOTICE
             return "\n".join(part for part in (owed, delta) if part)
 
         text = _layer3(state, head, l3_deadline, recall)
+        if not text and "- RETRACTED: the owner withdrew" not in head:
+            packet_tokens = diary_limit
     elif name == "PreCompact":
         from . import wip_state
         if not captured:
@@ -794,7 +836,8 @@ def main(argv=None):
     parser.add_argument("--scope", default="private", help="the ledger and archive scope (not public)")
     parser.add_argument("--trust-key", action="append", default=[], metavar="SCOPE=PUBKEY")
     parser.add_argument("--local-unsigned", action="store_true")
-    parser.add_argument("--deadline", type=float, default=DEADLINE, help="seconds before the hook gives up")
+    parser.add_argument("--deadline", type=float, default=DEADLINE,
+                        help=f"seconds before the hook gives up (maximum: {HOOK_SECONDS})")
     args = parser.parse_args(argv)
     owner = args.local_unsigned and args.scope == "private"
     if not owner and args.scope not in os.environ.get("COLD_ALLOWED_SCOPES", "public").split(","):
@@ -802,27 +845,33 @@ def main(argv=None):
     signal.signal(signal.SIGALRM, _late)
 
     archive = partial(open_archive, args.store, args.scope, args.trust_key, args.local_unsigned)
+    begun = time.monotonic()
+    expires = begun + min(HOOK_SECONDS, args.deadline)
+    late = UNSAVED
 
     try:
         folder = ledger.book(args.store, args.scope)
         event = json.loads(sys.stdin.read() or "{}")
         session = str(event.get("session_id") or event.get("sessionId") or "default")
-        if _event_name(event) == "UserPromptSubmit":
-            record(folder, event.get("prompt") or "", source=session,
-                   previous=_previous_assistant(event.get("transcript_path")), project=project_of(folder, event))
-        elif _event_name(event) == "PreCompact":
-            from . import wip_state
-            save_marked(folder, event.get("transcript_path"), session)
-            wip_state.capture_precompact(folder, event, session=session)
-        expires = time.monotonic() + args.deadline
+        with ledger.lock_by(max(expires, begun + 1.0)):
+            if _event_name(event) == "UserPromptSubmit":
+                record(folder, event.get("prompt") or "", source=session,
+                       previous=_previous_assistant(event.get("transcript_path")), project=lambda: project_of(folder, event))
+            elif _event_name(event) == "PreCompact":
+                from . import wip_state
+                save_marked(folder, event.get("transcript_path"), session)
+                wip_state.capture_precompact(folder, event, session=session)
+        late = NOTICE
         try:
             if args.deadline <= 0:
                 raise Late()
-            signal.setitimer(signal.ITIMER_REAL, args.deadline)
+            signal.setitimer(signal.ITIMER_REAL, max(0.001, expires - time.monotonic()))
             name, text = handle(folder, event, archive, captured=True, expires=expires)
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
-    except (Late, OSError, ValueError, AttributeError):
+    except Late:
+        name, text = _event_name(event), late
+    except (OSError, ValueError, AttributeError):
         return
     if text and name == "PreCompact":
         print(json.dumps({"systemMessage": text}))

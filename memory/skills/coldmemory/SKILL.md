@@ -18,29 +18,28 @@ ColdMemory answers from the user's Markdown notes, Notion exports and git repos.
 
 Show each command before running it, and never edit client settings without asking.
 
-1. ColdMemory needs Linux (Unix-only file flags), Python 3.11 or newer and `git`. Stop if any is missing:
+1. ColdMemory needs Linux, macOS or Windows via WSL (Unix-only file flags), Python 3.11 or newer and `git`. Stop if any is missing:
 
    ```bash
    uname -s && python3 --version && git --version
    ```
 
-2. Clone and install into a dedicated virtual environment (system Python on Linux is often PEP 668 externally managed; zero runtime dependencies; exposes the `coldmemory` CLI):
+2. Install from PyPI into a dedicated virtual environment (system Python on Linux is often PEP 668 externally managed; zero runtime dependencies; exposes the `coldmemory` CLI):
 
    ```bash
-   git clone https://github.com/coldstack-dev/coldmemory ~/.local/share/coldmemory-src
    python3 -m venv ~/.local/share/coldmemory-venv
-   ~/.local/share/coldmemory-venv/bin/python -m pip install --no-deps -e ~/.local/share/coldmemory-src
+   ~/.local/share/coldmemory-venv/bin/python -m pip install coldmemory
    ```
 
-   For offline installs, confirm `setuptools>=70.1` is installed on the host (`python3 -c "import setuptools; print(setuptools.__version__)"`), create the venv with `python3 -m venv --system-site-packages ~/.local/share/coldmemory-venv`, and add `--no-build-isolation` to `pip install`.
+   To install from source instead, clone `https://github.com/coldstack-dev/coldstack` and run `~/.local/share/coldmemory-venv/bin/python -m pip install --no-deps ./memory` from the clone.
 
-3. Ask the user which notes folder(s) to index (use `notion:/path` for a Notion export or `repo:/path` for a git checkout; plain paths default to `obsidian:`), then run the non-destructive preview:
+3. Ask the user which notes folder(s) to index (use `notion:/path` for a Notion export or `repo:/path` for a git checkout; plain paths default to `obsidian:`), then build the index and preview client changes. Use `--dry-run` to preview without building it.
 
    ```bash
    ~/.local/share/coldmemory-venv/bin/coldmemory init /path/to/notes
    ```
 
-   This creates a `0700` store at `~/.local/share/coldmemory`, picks a non-colliding bundle ID, compiles the vault, verifies one live `memory_ask` `file:line` quote, and previews detected clients without editing any config file.
+   This records the active store and creates a `0700` store at `${XDG_DATA_HOME:-$HOME/.local/share}/coldmemory`, picks a non-colliding bundle ID, compiles the vault, verifies one live `memory_ask` `file:line` quote, and previews detected clients without editing client settings.
 
 4. If the user approves wiring their detected clients (Claude Code, Codex, OpenBot, Hermes, Grok CLI), run with `--apply`:
 
@@ -48,6 +47,6 @@ Show each command before running it, and never edit client settings without aski
    ~/.local/share/coldmemory-venv/bin/coldmemory init /path/to/notes --apply
    ```
 
-   `--apply` backs up any existing config file with a timestamp before editing, wires 1-tool `--tools memory_ask` (234 schema tokens) plus `coldmemory.push` hooks for Claude Code and Codex (in Codex, run `/hooks` once to review and trust the generated hooks), copies the Hermes plugin files (printing its remaining env/`config.yaml` step), prints OpenBot Desktop's MCP form fields, adds the `memory_ask` server to `~/.grok/config.toml` for Grok CLI (no hooks; Grok loads the MCP instructions natively), and is idempotent on re-runs.
+   `--apply` backs up any existing config file with a timestamp before editing, wires 1-tool `--tools memory_ask` (196 compact JSON tokens or 234 with default spacing) plus `coldmemory.push` hooks for Claude Code and Codex (in Codex, run `/hooks` once to review and trust the generated hooks), copies the Hermes plugin files (printing its remaining env/`config.yaml` step), prints OpenBot Desktop's MCP form fields, adds the `memory_ask` server to `~/.grok/config.toml` for Grok CLI (no hooks; Grok loads the MCP instructions natively), and is idempotent on re-runs.
 
 5. Restart the client and call `memory_ask` once to confirm it returns a live `file:line` quote.

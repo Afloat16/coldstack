@@ -73,7 +73,10 @@ def _cartridge_evidence(decisions, quotes, max_words):
         cite = d.get("cite") or ""
         if cite:
             seen_refs.add(cite)
-        entries.append(f'- {d["key"]} ({d["decided"]}, {cite}): "{d["quote"]}"')
+        entry = f'- {d["key"]} ({d["decided"]}, {cite}): "{d["quote"]}"'
+        if d.get("source") and d.get("declared_expiry"):
+            entry += f' [source: {d["source"]}] [expires: {d["declared_expiry"]}]'
+        entries.append(entry)
     for q in quotes:
         ref = q.get("ref") or ""
         if ref in seen_refs:
@@ -102,7 +105,7 @@ def recall(query, *, store=None, scope=None, max_words=180, include_superseded=F
     STORE/_events are grepped within a 50 ms budget and listed apart from the verified quotes. Raw logs carry no scope,
     so this runs only for the owner's own unsigned private store, never with a role or a signed or other scope."""
     from . import ledger, rbac
-    from .citations import parse_citations
+    from .citations import extract_relative_base, parse_citations, resolve_relative_ref
     from .mcp_server import Server, ledger_answer, resolve_unsigned
     from .verifier import NO_MATCH
 
@@ -126,12 +129,12 @@ def recall(query, *, store=None, scope=None, max_words=180, include_superseded=F
     except ValueError as error:
         if str(error) != NO_BUNDLE or not unsigned:
             raise
-        answer = ledger_answer(store, names, query, NO_MATCH)
+        answer = ledger_answer(store, names, query, NO_MATCH, max_words=max_words)
     all_cites = parse_citations(answer)
     decisions = []
     for scope_name in (name for name in names if name != "public"):
         folder = ledger.book(store, scope_name)
-        loaded = ledger.load(folder)
+        loaded = ledger.owner_decisions(folder)
         by_key = {d.key: d for d in loaded}
         selected = []
         seen_keys = set()
@@ -148,9 +151,12 @@ def recall(query, *, store=None, scope=None, max_words=180, include_superseded=F
             if d.key not in seen_keys:
                 seen_keys.add(d.key)
                 selected.append(d)
-        decisions += [{name: row[name] for name in ("key", "decided", "cite", "quote", "why_not")}
+        decisions += [{name: row[name] for name in ("key", "decided", "cite", "quote", "why_not",
+                                                    "source", "valid_until", "declared_expiry") if name in row}
                       for row in (ledger.as_dict(d, folder) for d in selected)]
-    quotes = [{"ref": c.ref, "state": c.state, "quote": c.quote, "is_current": c.is_current}
+    base_dir = extract_relative_base(answer)
+    quotes = [{"ref": resolve_relative_ref(c.ref, base_dir), "state": c.state, "quote": c.quote,
+               "is_current": c.is_current}
               for c in all_cites if include_superseded or c.is_current]
     raw_answer = answer if include_superseded else _filter_current_text(answer, NO_MATCH)
     result = {
@@ -183,28 +189,30 @@ def recall(query, *, store=None, scope=None, max_words=180, include_superseded=F
 
 
 def decide(key, text, *, store=None, scope="private", why_not=(), locked=None, source="", role=None,
-           rbac_policy=None, valid_from=None, valid_until=None):
+           rbac_policy=None, valid_from=None, valid_until=None, if_current=None):
     """Record or replace the owner's decision for key; returns the same dict as `coldmemory decide --json`.
 
-    With role set, the role must be allowed to write scope, checked before any ledger file is touched."""
+    With role set, the role must be allowed to write scope, checked before any ledger file is touched. With
+    if_current, the write is refused (ledger.StaleWriteError) unless that text is still the decision for key."""
     from . import ledger, rbac
 
     rbac.role_stack(_store(store), role, rbac_policy, [scope], access="write")
     folder = ledger.book(_store(store), scope)
     why_not = [why_not] if isinstance(why_not, str) else list(why_not)
     return ledger.as_dict(ledger.decide(folder, key, text, source=source, why_not=why_not, locked=locked,
-                                        valid_from=valid_from, valid_until=valid_until), folder)
+                                        valid_from=valid_from, valid_until=valid_until, if_current=if_current), folder)
 
 
 def main(argv=None):
     import argparse
 
     from .rbac import AccessDeniedError
+    from . import plain_error
     from .redact import scrub
 
     parser = argparse.ArgumentParser(prog="coldmemory recall", description=__doc__)
     parser.add_argument("query")
-    parser.add_argument("--store", help="store folder (default: ~/.local/share/coldmemory)")
+    parser.add_argument("--store", help="store folder (default: the active store)")
     parser.add_argument("--scope", help="scope to search (default: private, or every scope --role may read)")
     parser.add_argument("--role", help="search only the scopes this role may read in the access policy")
     parser.add_argument("--rbac", metavar="POLICY", help="access policy file (default: STORE/_ledger/rbac.json)")
@@ -231,10 +239,10 @@ def main(argv=None):
                         cartridge=args.cartridge, url=args.url, cartridge_dir=args.cartridge_dir,
                         role=args.role, rbac_policy=args.rbac, raw_fallback=args.raw_fallback)
     except AccessDeniedError as error:
-        sys.stderr.write(f"coldmemory: {scrub(str(error))}\n")
+        sys.stderr.write(f"coldmemory: {scrub(plain_error(error))}\n")
         sys.exit(2)
     except (OSError, ValueError) as error:
-        sys.exit(f"coldmemory: {scrub(str(error))}")
+        sys.exit(f"coldmemory: {scrub(plain_error(error))}")
     if args.json:
         print(json.dumps(result))
     elif "cartridge" in result:

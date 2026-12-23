@@ -128,3 +128,34 @@ def test_signed_compile_cli_and_ask(pilot, tmp_path):
                              f"public={keys['public'] / 'trust.pem'}", "What is the route?"],
                             capture_output=True, text=True, check=True)
     assert "amber" in answer.stdout
+
+
+def test_public_server_never_opens_denied_payloads(pilot, tmp_path, monkeypatch):
+    import builtins
+    import io
+    import os
+
+    keys, _, store = pilot
+    compile_for(pilot, "public")
+    folder = tmp_path / "unshared"
+    folder.mkdir()
+    (folder / "note.md").write_text("The route is violet.")
+    private = compile_bundle(store, "hidden", [parse_source(f"notion:{folder}")], training=True,
+                             sign_key=keys["private"] / "sign.pem")
+    opened = set()
+
+    def track(fn):
+        def wrapped(file, *args, **kwargs):
+            if not isinstance(file, int):
+                opened.add(Path(file))
+            return fn(file, *args, **kwargs)
+        return wrapped
+
+    for module in (builtins, io, os):
+        monkeypatch.setattr(module, "open", track(module.open))
+    server = Server(store, ["public"], trust_keys=[f"public={keys['public'] / 'trust.pem'}"])
+    for _ in range(2):
+        assert "amber" in server.memory_ask("Which route?")
+    assert private.path / "memory.json" in opened
+    assert not {path for path in opened if folder in path.parents or
+                (private.path in path.parents and path.name != "memory.json")}

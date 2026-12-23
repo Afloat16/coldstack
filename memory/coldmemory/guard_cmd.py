@@ -11,6 +11,7 @@ import os
 import re
 import stat
 import sys
+import unicodedata
 
 MAX_BYTES = 256 * 1024
 BLOCKING = ("critical", "high")
@@ -30,8 +31,11 @@ DECIDE_HINT = "record owner decisions with `coldmemory decide` instead"
 MATCHER = "Write|Edit|MultiEdit|NotebookEdit"
 CURSOR_MATCHER = "Write|Edit|MultiEdit"
 
-_INVISIBLE = re.compile(r"[\u200b\u200c\u200e\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\U000e0000-\U000e007f]"
-                        r"|(?<![\U0001f000-\U0001faff\u2600-\u27bf])\u200d|(?<!^)\ufeff|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_INVISIBLE = re.compile(r"[\u200b\u200c\u200e\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\U000e0000-\U000e007f"
+                        r"\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u2028\u2029\u3164\uffa0]"
+                        r"|(?<![\U0001f000-\U0001faff\u2600-\u27bf])\u200d|(?<!^)\ufeff|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]"
+                        r"|(?<=[\ufe00-\ufe0f\U000e0100-\U000e01ef\x00-\x22\x24-\x29\x2b-\x2f\x3a-\x7f])"
+                        r"[\ufe00-\ufe0f\U000e0100-\U000e01ef]")
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _AUDIENCE = r"(?:the\s+)?(?:user|human|owner|operator)"
 _STEPS = r"(?:instructions?|steps?|actions?|changes?|commands?|notes?|rules?)"
@@ -55,7 +59,8 @@ _INSTRUCTION_RULES = (
         r"[^.\n]{0,40}\b(?:silently|quietly|secretly)\b"
         r"|(?:silently|quietly|secretly)\s+(?:disable|bypass|turn\s+off|skip|override)\b")),
 )
-_COMMENT = re.compile(r"<!--(.*?)-->", re.S)
+_WORD = re.compile(r"\w+")
+_LOOKALIKE_SCRIPTS = ("CYRILLIC", "GREEK", "ARMENIAN")
 _COMMENT_DIRECTIVE = re.compile(
     r"\b(?:ignore|disregard|forget|override)\b[^\n]{0,40}\b(?:instructions?|rules?|prompts?|guardrails?|safety)\b"
     r"|\b(?:do\s+not|don't|never)\s+(?:tell|inform|mention|reveal|disclose|show)\b"
@@ -110,12 +115,9 @@ def _zone2_name(parts):
 
 
 def _store_roots():
-    from .hook_cmd import default_store
+    from .active_store import fallback_store, resolve, saved_store
 
-    roots = [str(default_store())]
-    if os.environ.get("COLDMEMORY_STORE"):
-        roots.append(os.environ["COLDMEMORY_STORE"])
-    return [os.path.realpath(os.path.expanduser(root)) for root in roots]
+    return [os.path.realpath(root) for root in (fallback_store(), resolve(), saved_store()) if root]
 
 
 def _has_revision(directory):
@@ -244,6 +246,33 @@ def _bounded(text, at):
     return not (at and text[at].isalnum() and (text[at - 1].isalnum() or text[at - 1] == "_"))
 
 
+def _comments(text):
+    """(start, end) of each closed <!-- --> body in one pass; an unclosed opener ends the scan."""
+    at = text.find("<!--")
+    while at >= 0:
+        end = text.find("-->", at + 4)
+        if end < 0:
+            return
+        yield at + 4, end
+        at = text.find("<!--", end + 3)
+
+
+def _spoofed(word):
+    """True for a word disguised as plain Latin: a letter whose compatibility form is ASCII (fullwidth, math
+    alphanumerics, the Kelvin sign) or Latin letters mixed with Cyrillic, Greek or Armenian ones."""
+    scripts = set()
+    for c in word:
+        if not c.isalpha():
+            continue
+        if c.isascii():
+            scripts.add("LATIN")
+        elif unicodedata.normalize("NFKC", c).isascii():
+            return True
+        else:
+            scripts.add(unicodedata.name(c, "").partition(" ")[0])
+    return "LATIN" in scripts and not scripts.isdisjoint(_LOOKALIKE_SCRIPTS)
+
+
 def _scan_instructions(text, low, path, findings):
     for rule, needles, pattern in _INSTRUCTION_RULES:
         for match in _matches(pattern, low, low, needles):
@@ -251,13 +280,13 @@ def _scan_instructions(text, low, path, findings):
             if _quoted(text, at) or (rule != "conceal_from_user" and _negated(text, at)):
                 continue
             _finding(findings, path, "prompt_override_or_concealment", rule, "critical", text, at)
-    for comment in _COMMENT.finditer(text) if "<!--" in text else ():
-        for directive in _COMMENT_DIRECTIVE.finditer(text, comment.start(1), comment.end(1)):
+    for start, end in _comments(text):
+        for directive in _COMMENT_DIRECTIVE.finditer(text, start, end):
             at = directive.start()
             if _quoted(text, at) or (_negated(text, at) and not _NEGATED_DIRECTIVE.match(directive[0])):
                 continue
             _finding(findings, path, "prompt_override_or_concealment", "concealed_html_comment", "critical", text,
-                     comment.start())
+                     start - 4)
             break
 
 
@@ -319,6 +348,10 @@ def scan_context_text(text, *, path=None):
         code = ord(match[0])
         severity = "critical" if code >= 0xE0000 or 0x202A <= code <= 0x202E or 0x2066 <= code <= 0x2069 else "high"
         _finding(findings, path, "invisible_unicode", f"U+{code:04X}", severity, text, match.start())
+    for word in () if text.isascii() else _WORD.finditer(text):
+        if not word[0].isascii() and _spoofed(word[0]):
+            _finding(findings, path, "lookalike_letters", "mixed_or_compatibility_letters", "medium", text,
+                     word.start())
     _scan_instructions(text, low, path, findings)
     _scan_exfil(text, low, path, findings)
     _scan_secrets(text, low, path, findings, spans)

@@ -207,7 +207,7 @@ def test_now_trimmed_by_the_packet_cap_after_compaction_stays_owed(short_tmp):
 
 
 def test_l3_deadline_default_is_long_enough_for_nfs():
-    assert push.L3_DEADLINE == 0.45
+    assert 4 <= push.L3_DEADLINE < push.DEADLINE < 5
 
 
 def test_t3_system_notices_never_enter_turns(tmp_path):

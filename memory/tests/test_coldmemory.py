@@ -18,6 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
+import speed
 import pytest
 
 PROJECT = Path(__file__).resolve().parent.parent
@@ -102,7 +103,7 @@ def test_long_code_blocks_parse_in_linear_time(tmp_path):
                               "New.md": "# New\n\n" + code})
     start = time.perf_counter()
     notes = corpus(source).notes
-    assert time.perf_counter() - start < 0.5
+    speed.record('long code blocks', (time.perf_counter() - start) * 1000)
     assert notes["vault/Old.md"].superseded_by == ["vault/New.md"]
 
 
@@ -175,7 +176,7 @@ def test_symlinks_pipes_and_large_files_are_skipped(tmp_path):
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "private.md").write_text("OUTSIDE-TEXT")
-    source = vault(tmp_path, {"ok.md": "# ok\n", "big.md": "x" * ((1 << 20) + 1)})
+    source = vault(tmp_path, {"ok.md": "# ok\n", "big.md": "x" * (ingest.MAX_BYTES + 1)})
     root = Path(source.root)
     (root / "link.md").symlink_to(outside / "private.md")
     (root / "linked").symlink_to(outside, target_is_directory=True)
@@ -495,7 +496,7 @@ def _scan_every_posting(engine, query, limit):
     scores = defaultdict(float)
     note_bonus = defaultdict(float)
     hint = parse_temporal_hint(query, engine._max_date_str)
-    present, weights, _ = engine._expand_query(set(terms(query)))
+    present, weights, _ = engine._expand_query(set(terms(query)), query)
     for term, weight in zip(present, weights):
         for doc, count in zip(*engine.postings[term]):
             size = engine.docs[doc][2] / engine.average
@@ -1407,7 +1408,7 @@ def test_recorded_note_waits_for_approval_and_unchanged_sources(small):
     assert again == text and len(queue.read_text().splitlines()) == 1
 
     def rows():
-        bundle = spec.compile_bundle(small.store, "small", [small.source])
+        bundle = spec.compile_bundle(small.store, "small", [small.source], training=True)
         return bundle.manifest["counts"], "indigo" in (bundle.path / "train.jsonl").read_text()
 
     assert rows()[1] is False
@@ -1592,16 +1593,18 @@ def test_network_check_sees_the_loopback_model_call(trained, llama):
 
 def test_package_imports_only_the_standard_library():
     lazy = defaultdict(set)
-    for path in (PROJECT / "coldmemory").glob("*.py"):
+    package = PROJECT / "coldmemory"
+    for path in package.rglob("*.py"):
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             names = [a.name for a in node.names] if isinstance(node, ast.Import) else \
                 [node.module] if isinstance(node, ast.ImportFrom) and not node.level else []
             for name in names:
                 if name.split(".")[0] not in sys.stdlib_module_names:
-                    lazy[path.name].add(name.split(".")[0])
+                    lazy[path.relative_to(package).as_posix()].add(name.split(".")[0])
     expected = {
         "hybrid.py": {"numpy", "onnxruntime", "tokenizers"},
         "hermes_provider.py": {"agent"},
+        "watch_runtime.py": {"watchfiles"},
     }
     if train_cartridge is not None:
         expected["train_cartridge.py"] = {"torch", "peft", "transformers", "gguf"}

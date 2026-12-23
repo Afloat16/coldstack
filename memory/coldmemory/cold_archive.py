@@ -8,13 +8,13 @@ import json
 import os
 import re
 import sqlite3
-import tempfile
 import threading
 import time
 import unicodedata
 from pathlib import Path
 
 from . import live_cards
+from .limits import SAFETY_MS
 from .push import tokens
 
 STOPWORDS = frozenset((
@@ -68,6 +68,8 @@ def _write_archive(path, cards):
         db.execute('PRAGMA journal_mode=MEMORY')
         db.execute('CREATE TABLE archive_card(sid TEXT PRIMARY KEY, name TEXT, corpus TEXT, state TEXT, '
                    'updated_at TEXT, card_json TEXT, scope TEXT)')
+        db.execute('CREATE INDEX archive_sid ON archive_card(lower(sid))')
+        db.execute('CREATE INDEX archive_name ON archive_card(lower(name))')
         fts = _fts5(db)
         if not fts:
             db.execute('CREATE TABLE archive_terms(term TEXT, sid TEXT, PRIMARY KEY(term, sid)) WITHOUT ROWID')
@@ -93,6 +95,7 @@ def build_cold_archive(store, archive_path, *, now=None, archive_after_days=21, 
     cards = list(views['streams'].values())
     path = Path(archive_path)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    import tempfile
     fd, temporary = tempfile.mkstemp(prefix='.' + path.name + '.', dir=path.parent)
     os.close(fd)
     try:
@@ -171,7 +174,8 @@ def _reader(path):
     cached = _READERS.get(key)
     if cached and cached[0] == identity:
         return cached[1]
-    db = sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, check_same_thread=False)
+    from urllib.parse import quote
+    db = sqlite3.connect('file:' + quote(str(path.resolve())) + '?mode=ro', uri=True, check_same_thread=False)
     if cached:
         cached[1].close()
     _READERS[key] = (identity, db)
@@ -190,13 +194,22 @@ def warm_reader(archive_path, timeout_ms=None):
         _READERS_LOCK.release()
 
 
-def wake_archived_cards(archive_path, prompt, *, exclude_sids=(), limit=2, deadline_ms=5.0, stat_cache=None,
-                        allowed_scopes=None):
+def wake_archived_cards(archive_path, prompt, *, exclude_sids=(), limit=2, deadline_ms=SAFETY_MS, stat_cache=None,
+                        allowed_scopes=None, late=None):
     """Return up to limit full stream cards from the archive, with spans re-verified on disk.
 
-    Exact stream-name matches are always considered. Nothing is returned after the deadline.
+    Exact stream-name matches are always considered. Nothing is returned after the deadline; a list passed as late
+    then gets an entry.
     """
     end = time.monotonic() + max(0.0, deadline_ms) / 1000
+    try:
+        return _wake(archive_path, prompt, exclude_sids, limit, end, stat_cache, allowed_scopes)
+    finally:
+        if late is not None and time.monotonic() >= end:
+            late.append('archive')
+
+
+def _wake(archive_path, prompt, exclude_sids, limit, end, stat_cache, allowed_scopes):
     terms = query_terms(prompt)
     path = Path(archive_path)
     if not terms or limit <= 0 or not path.is_file() or time.monotonic() >= end:

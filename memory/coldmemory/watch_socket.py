@@ -8,9 +8,12 @@ import stat
 import socket
 import socketserver
 import threading
+import time
 from pathlib import Path
 
 from . import card_router, cold_archive
+from .fast_hook import UNCONFIRMED
+from .limits import NOTICE, SAFETY_MS, WATCHER_SECONDS
 
 
 def socket_path(store):
@@ -33,7 +36,7 @@ def socket_path(store):
     return directory / name
 
 
-def query_watch_socket(store, req, timeout_ms=15.0):
+def query_watch_socket(store, req, timeout_ms=WATCHER_SECONDS * 1000):
     if not hasattr(socket, 'AF_UNIX'):
         return None
     try:
@@ -46,59 +49,148 @@ def query_watch_socket(store, req, timeout_ms=15.0):
             result = json.loads(response)
             return result['packet'] if isinstance(result.get('packet'), str) else None
     except (OSError, ValueError, KeyError):
-        return None
+        return UNCONFIRMED if isinstance(req.get('capture'), dict) else None
+
+
+WHISPER_BUDGET_MS = SAFETY_MS
 
 
 class WatchSocket:
+    _warm = None
+
     def __init__(self, store):
-        self.root = Path(store) / '_ledger/private'
+        self._store = Path(store)
+        self.root = self._store / '_ledger/private'
+        self._current = self._store / 'private/current.json'
+        self._archive = self.root / 'archive.sqlite'
+        self._missed = self.root / 'missed_hunts.sqlite'
         self.path = socket_path(store)
         self.server = None
         self.thread = None
         self.signature = None
+        self._streams = self.root / "views/streams.json"
         self.snapshot = None
         self.session_states = {}
         self._load_lock = threading.Lock()
+        self._notes = None
+        self._notes_lock = threading.Lock()
+        self._whisper_gate = threading.Lock()
 
     def refresh(self):
-        views = self.root / 'views'
-        if not (views / 'streams.json').is_file() and (self.archive() or self.missed_hunts()):
-            if self.archive():
-                cold_archive.warm_reader(self.archive(), timeout_ms=5)
+        return self._refresh(routing=False)
+
+    def _refresh(self, *, routing):
+        try:
+            st = self._streams.stat()
+        except FileNotFoundError:
+            archive = self.archive()
+            if not archive and not self.missed_hunts():
+                raise
+            if archive:
+                cold_archive.warm_reader(archive, timeout_ms=5)
             return card_router.empty_snapshot()
-        if (views / 'streams.json').stat().st_mtime_ns == self.signature:
-            return self.snapshot
+        warm = self._warm
+        if warm and warm[:2] == (st.st_ino, st.st_mtime_ns):
+            return warm[3] if routing else warm[2]
         if not self._load_lock.acquire(blocking=self.snapshot is None):
             return self.snapshot
         try:
-            signature = (views / 'streams.json').stat().st_mtime_ns
-            if signature != self.signature:
-                snapshot = card_router.load_views(views)
-                cold_archive.warm_reader(self.root / 'archive.sqlite', timeout_ms=5)
+            st = self._streams.stat()
+            identity = st.st_ino, st.st_mtime_ns
+            if not self._warm or identity != self._warm[:2]:
+                snapshot = card_router.load_views(self._streams.parent)
+                cold_archive.warm_reader(self._archive, timeout_ms=5)
                 self.snapshot = snapshot
-                self.signature = signature
+                self.signature = st.st_mtime_ns
+                # Control publication replaces streams.json before advancing its marker.
+                # Only an identity-checked socket hit can skip the retained-view check.
+                fast = snapshot
+                if snapshot.get("version") is None:
+                    fast = snapshot.copy()
+                    fast.pop("version", None)
+                self._warm = (*identity, snapshot, fast)
             return self.snapshot
         finally:
             self._load_lock.release()
 
     def archive(self):
-        path = self.root / 'archive.sqlite'
-        return path if path.is_file() else None
+        return self._archive if self._archive.is_file() else None
 
     def missed_hunts(self):
-        path = self.root / 'missed_hunts.sqlite'
-        return path if path.is_file() else None
+        return self._missed if self._missed.is_file() else None
+
+    def whisper(self, prompt, context):
+        """The tap_shoulder whisper from the store's private notes, or '' while another request is using them."""
+        from . import push, tap_shoulder
+        if not self._notes_lock.acquire(blocking=False):
+            return ''
+        try:
+            if self._notes is None:
+                self._notes = push.open_archive(str(self._store), 'private', (), True)
+            return tap_shoulder.whisper(tap_shoulder.engines(self._notes), prompt, context, self.root)
+        finally:
+            self._notes_lock.release()
+
+    def _bounded_whisper(self, prompt, context, budget_ms):
+        """Run self.whisper within budget_ms on one daemon slot; return '' on overlap and NOTICE on timeout."""
+        if budget_ms <= 0:
+            return ''
+        gate = vars(self).setdefault('_whisper_gate', threading.Lock())
+        if not gate.acquire(blocking=False):
+            return ''
+        done = threading.Event()
+        result = ['']
+
+        def run():
+            try:
+                value = self.whisper(prompt, context)
+                if isinstance(value, str):
+                    result[0] = value
+            except Exception:
+                pass
+            finally:
+                done.set()
+                gate.release()
+
+        try:
+            threading.Thread(target=run, daemon=True, name='coldmemory-whisper').start()
+        except RuntimeError:
+            gate.release()
+            return ''
+        return result[0] if done.wait(budget_ms / 1000.0) else NOTICE
 
     def route(self, request):
-        return card_router.route_snapshot(self.refresh(), **request, archive_path=self.archive(),
-                                          missed_hunt_path=self.missed_hunts())
+        context = request.pop('context', None)
+        whisper = ''
+        prompt = request.get('prompt', '')
+        allowed = request.get('allowed_scopes')
+        limit = int(request.get('max_tokens', 480))
+        eligible = (isinstance(context, str) and isinstance(prompt, str)
+                    and request.get('turn_kind', 'turn') in ('turn', 'first_turn')
+                    and limit >= 300 and not request.get('clean_slate')
+                    and not card_router.CLEAN_SLATE_PREFIX.match(prompt)
+                    and (allowed is None or 'private' in allowed))
+        if eligible:
+            budget_ms = WHISPER_BUDGET_MS
+            if 'deadline_ms' in request:
+                budget_ms = min(budget_ms, max(0.0, float(request['deadline_ms']) * 0.5))
+            started = time.monotonic()
+            whisper = self._bounded_whisper(prompt, context, budget_ms)
+            if 'deadline_ms' in request:
+                request['deadline_ms'] = max(0.0, float(request['deadline_ms']) - (time.monotonic() - started) * 1000)
+        snapshot = self.refresh() if self._warm is None else self._refresh(routing=True)
+        return card_router.route_snapshot(snapshot, **request, archive_path=self.archive(),
+                                          missed_hunt_path=self.missed_hunts(), whisper=whisper)
 
     def raw_hook(self, argv, raw, env=None):
         from . import hook_cmd, push
+        if env is not None and 'COLDMEMORY_NO_USAGE_LOG' in os.environ:
+            env = {'COLDMEMORY_NO_USAGE_LOG': os.environ['COLDMEMORY_NO_USAGE_LOG'], **env}
         args = hook_cmd._fast_parse_exec_args(argv)
         if args is None or args.scope != 'private' or args.trust_key or args.require_signed or args.prompt is not None:
             return None
-        if Path(args.store).expanduser().resolve() != self.root.parent.parent.resolve():
+        requested = Path(args.store).expanduser()
+        if requested != self._store and requested.resolve() != self._store.resolve():
             return None
         event = json.loads(raw or b'{}')
         if not isinstance(event, dict):
@@ -118,10 +210,13 @@ class WatchSocket:
             return None
         if hook_cmd._pending_ledger(self.root, event.get('session_id', 'watch')):
             return None
-        if (self.root.parent.parent / 'private/current.json').exists():
+        if self._current.exists():
             return None
         prompt = event.get('lastUserInput', '') if antigravity else event.get('prompt', '')
         if not isinstance(prompt, str):
+            return None
+        from . import day_lookup, ledger
+        if name == 'UserPromptSubmit' and day_lookup.parse(ledger.owner_words(prompt)):
             return None
         kind = {'SessionStart': 'session_start', 'PostCompact': 'post_compact'}.get(name, 'first_turn')
         if name == 'SessionStart' and event.get('source') == 'compact':
@@ -134,17 +229,23 @@ class WatchSocket:
         session = push.session_of(event)
         state_path = push._state_path(self.root, session, env)
         cache_key = str(state_path)
-        state = dict(self.session_states.get(cache_key, push._load_state(state_path))) if args.no_capture else push._load_state(state_path)
+        state = (dict(self.session_states[cache_key]) if args.no_capture and cache_key in self.session_states
+                 else push._load_state(state_path))
         if antigravity and event.get('turn') and state.get('turn') == event['turn']:
             return (b'{}\n' if fmt == 'antigravity' else b'', None)
         if name == 'UserPromptSubmit' and state.get('cards_seen'):
             kind = 'turn'
         clean_slate = args.clean_slate or hook_cmd.clean_slate_env(env) or hook_cmd._clean_slate_prompt(prompt)
-        req = dict(prompt=prompt, cwd=event.get('cwd'), turn_kind=kind, max_tokens=args.max_tokens, tz_name=(env or {}).get('TZ'),
-                   clean_slate=clean_slate)
+        cold_ms = min(hook_cmd._cold_hook_deadline_ms(), WATCHER_SECONDS * 900)
+        req = dict(prompt=prompt, cwd=push._project_dir(event), turn_kind=kind, max_tokens=args.max_tokens, tz_name=(env or {}).get('TZ'),
+                   clean_slate=clean_slate, deadline_ms=cold_ms, verify_cap_ms=cold_ms)
+        if name == 'UserPromptSubmit':
+            from . import tap_shoulder
+            req['context'] = tap_shoulder.recent(event, state)
+            tap_shoulder.remember(state, prompt)
         if kind == 'post_compact' and not clean_slate:
             from . import wip_state
-            tasks = wip_state.open_tasks(self.root, cwd=push._project_dir(event), session=session)
+            tasks = wip_state.open_tasks(self.root, cwd=req['cwd'], session=session)
             if tasks:
                 req['open_tasks'] = tasks
         text = self.route(req)
@@ -164,9 +265,10 @@ class WatchSocket:
                 self.session_states[cache_key] = state
             else:
                 push._save_state(state_path, state)
-                hook_cmd._record_hook_usage(name, self.root.parent.parent, 'private', text, hook_cmd._provider(args, event, env), env=env)
+                hook_cmd._record_hook_usage(name, self._store, 'private', text, hook_cmd._provider(args, event, env), env=env)
                 if capture:
-                    threading.Thread(target=self.capture, args=(capture, env), daemon=True).start()
+                    return self.capture(capture, env)
+        commit.saving = bool(capture)
         if fmt == 'antigravity':
             result = {'injectSteps': [{'systemMessage': {'systemMessage': text}}]} if text else {}
         elif text:
@@ -177,13 +279,18 @@ class WatchSocket:
 
     def send_raw_reply(self, output, stream, reader):
         reply = output[0] if output is not None else b''
-        stream.write((f'0 {len(reply)}\n'.encode() if output is not None else b'1 0\n') + reply)
+        saving = output is not None and getattr(output[1], 'saving', False)
+        code = 1 if output is None else 2 if saving else 0
+        stream.write(f'{code} {len(reply)}\n'.encode() + reply)
         stream.flush()
         if output is not None and reader.read(1) == b'\x06' and output[1] is not None:
-            output[1]()
+            saved = output[1]()
+            if saving and saved is not False:
+                stream.write(b'\x06')
+                stream.flush()
 
     def capture(self, event, env=None):
-        from . import event_log, push
+        from . import event_log, ledger, push
         text = event.get('prompt', '')
         metadata = dict(event)
         metadata.setdefault('role', 'user')
@@ -196,14 +303,17 @@ class WatchSocket:
         if event_log.classify_turn(text, source=provider, metadata=metadata) != event_log.ProvenanceTier.T0_OWNER:
             return
         try:
-            push.record(self.root, text, source=event.get('session_id') or event.get('conversationId') or 'watch',
-                        previous=push._previous_assistant(event.get('transcript_path')), project=push.project_of(self.root, event, env=env))
-        except (OSError, ValueError):
-            return
+            with ledger.lock_by(time.monotonic() + WATCHER_SECONDS):
+                push.record(self.root, text, source=event.get('session_id') or event.get('conversationId') or 'watch',
+                            previous=push._previous_assistant(event.get('transcript_path')),
+                            project=lambda: push.project_of(self.root, event, env=env))
+        except (OSError, ValueError, push.Late):
+            return False
 
     def start(self):
         import importlib
         importlib.import_module('.hook_cmd', __package__)
+        importlib.import_module('.tap_shoulder', __package__)
         if not hasattr(socket, 'AF_UNIX'):
             return self
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -229,7 +339,7 @@ class WatchSocket:
 
         class Handler(socketserver.StreamRequestHandler):
             def handle(self):
-                self.connection.settimeout(.1)
+                self.connection.settimeout(.5)
                 try:
                     first = self.rfile.readline(65537)
                     if first.startswith(b'CMHOOK2 '):
@@ -248,20 +358,22 @@ class WatchSocket:
                         owner.send_raw_reply(output, self.wfile, self.rfile)
                         return
                     request = json.loads(first)
-                    allowed = {'prompt', 'cwd', 'turn_kind', 'max_tokens', 'deadline_ms', 'capture', 'clean_slate', 'open_tasks'}
+                    allowed = {'prompt', 'cwd', 'turn_kind', 'max_tokens', 'deadline_ms', 'capture', 'clean_slate', 'open_tasks',
+                               'context'}
                     if not isinstance(request, dict) or set(request) - allowed:
                         return
                     capture = request.pop('capture', None)
                     packet = owner.route(request)
+                    if isinstance(capture, dict) and owner.capture(capture) is False:
+                        packet = UNCONFIRMED + '\n' + packet
                     self.wfile.write(json.dumps(dict(packet=packet)).encode() + b'\n')
                     self.wfile.flush()
-                    if isinstance(capture, dict):
-                        threading.Thread(target=owner.capture, args=(capture,), daemon=True).start()
                 except (OSError, ValueError, TypeError, KeyError):
                     return
 
         class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
             daemon_threads = True
+            request_queue_size = 128
 
         self.server = Server(str(self.path), Handler)
         os.chmod(self.path, 0o600)

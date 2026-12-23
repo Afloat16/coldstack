@@ -1,13 +1,13 @@
 """Zero-dependency health check for a local ColdMemory installation and store."""
 
 import json
-import shlex
+import os
 import shutil
 import sys
 import time
 from pathlib import Path
 
-from . import __version__, wiki_preset
+from . import __version__, hybrid, wiki_preset
 from . import cartridge_spec as spec
 from .citations import parse_citations
 from .init_cmd import _candidate_queries, antigravity_t3_hook_checks, default_store
@@ -21,7 +21,7 @@ def _check_store_dir(store_path):
     try:
         spec._check_private(store_path, directory=True)
     except ValueError as exc:
-        return False, f"{store_path}: {exc} (run: chmod 700 {shlex.quote(str(store_path))})"
+        return False, spec.store_problem(store_path, exc)
     return True, f"{store_path} (mode 0700)"
 
 
@@ -83,6 +83,11 @@ def run(args, *, out=None):
     report(bool(git_bin), "git", git_bin or "not found on PATH (needed for repo: sources)")
     for line in antigravity_t3_hook_checks():
         print(line, file=out)
+    hybrid_off = os.environ.get("COLDMEMORY_HYBRID", "").strip().lower() in ("0", "false", "off", "no")
+    if os.environ.get("COLDMEMORY_HYBRID_MODEL", "").strip() and not hybrid_off and not hybrid.available():
+        print("[WARN] hybrid: COLDMEMORY_HYBRID_MODEL is set, but numpy, onnxruntime and tokenizers are not all "
+              "installed, so answers use keyword search only (install them: pip install numpy onnxruntime "
+              "tokenizers)", file=out)
 
     store_path = Path(args.store).expanduser() if args.store else default_store()
     store_ok, store_detail = _check_store_dir(store_path)
@@ -93,6 +98,7 @@ def run(args, *, out=None):
     scope = args.scope or "private"
     trust_keys = list(args.trust_key or [])
     local_unsigned = bool(args.local_unsigned) or (scope == "private" and not trust_keys)
+    lone = scope == "private" and not trust_keys
 
     try:
         server = Server(store_path, [scope], trust_keys=trust_keys, local_unsigned=local_unsigned)
@@ -100,7 +106,7 @@ def run(args, *, out=None):
         failed_in_scope = _failed_bundles_in_scope(store_path, scope, server.trusted)
         if failed_in_scope:
             ident, err = failed_in_scope[0]
-            report(False, "bundles", f"{ident}: {err}")
+            report(False, "bundles", lone and spec.trouble(store_path) or f"{ident}: {err}")
             return 1
         if not engines:
             report(False, "bundles", f"no live bundles in {store_path} for scope {scope!r}")
@@ -108,7 +114,7 @@ def run(args, *, out=None):
         status_text = server.memory_status().strip()
         report(True, "bundles", status_text.splitlines()[0] if status_text else f"{len(engines)} bundle(s) loaded")
     except (OSError, ValueError) as exc:
-        report(False, "bundles", str(exc))
+        report(False, "bundles", lone and spec.trouble(store_path) or str(exc))
         return 1
 
     # Audit any LLM Wiki (raw/ + wiki/) sources independently of live_query outcome.

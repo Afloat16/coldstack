@@ -1,0 +1,1218 @@
+{
+  "version": "meme-fact-change-v1",
+  "seeds": [
+    879487,
+    710266,
+    649585,
+    781906,
+    290101
+  ],
+  "world_sha256": [
+    "5c56799cb08e115f45cf939d78a58efd271330f8c0365f5bc2caa80abe887c2f",
+    "5b287f5a0f6b3f847f020ca29e11ffe56ac20f081c93a79b5f24c9d28b7f7d3e",
+    "48c6ac43651caa0d92060a93f660b9e390a788e9f9bf5b206ba3c3cf0e77904d",
+    "582747b83f458651dec12f7ea3aed46bb076c0d768b1b088248c12daba4f6a72",
+    "e3b3155d1621609c845d6fd304283c8a30aff90a605041f0f9ce93b2a43ee4d1"
+  ],
+  "questions_per_route": 540,
+  "target": {
+    "commit": "b3ff5496f402cef5c2bd58abe6d2b4d1d2487113",
+    "engine_tree": "ebbe59a64667e724314d7063ffd0cd4f1f67f515",
+    "engine_modified": false
+  },
+  "python": "3.14.4",
+  "machine": "Linux x86_64, 8 CPUs",
+  "jobs": 8,
+  "scores": {
+    "180": {
+      "decisions": {
+        "static_recall": {
+          "count": 60,
+          "total": 60,
+          "percent": 100.0,
+          "interval_95": [
+            94.0,
+            100.0
+          ]
+        },
+        "fact_change": {
+          "count": 180,
+          "total": 180,
+          "percent": 100.0,
+          "interval_95": [
+            97.9,
+            100.0
+          ]
+        },
+        "stale_detection": {
+          "count": 60,
+          "total": 60,
+          "percent": 100.0,
+          "interval_95": [
+            94.0,
+            100.0
+          ]
+        },
+        "retraction": {
+          "count": 60,
+          "total": 60,
+          "percent": 100.0,
+          "interval_95": [
+            94.0,
+            100.0
+          ]
+        },
+        "cascade": {
+          "count": 60,
+          "total": 60,
+          "percent": 100.0,
+          "interval_95": [
+            94.0,
+            100.0
+          ]
+        },
+        "absence": {
+          "count": 60,
+          "total": 60,
+          "percent": 100.0,
+          "interval_95": [
+            94.0,
+            100.0
+          ]
+        },
+        "stale_bleed": {
+          "count": 0,
+          "total": 300,
+          "percent": 0.0,
+          "interval_95": [
+            0.0,
+            1.3
+          ]
+        },
+        "false_alarm": {
+          "count": 0,
+          "total": 120,
+          "percent": 0.0,
+          "interval_95": [
+            -0.0,
+            3.1
+          ]
+        },
+        "breakdown": {
+          "static_recall": {
+            "pass": 60
+          },
+          "update_one": {
+            "pass": 60
+          },
+          "update_chain": {
+            "pass": 60
+          },
+          "temporal_order": {
+            "pass": 60
+          },
+          "stale_claim": {
+            "pass": 60
+          },
+          "true_claim": {
+            "pass": 60
+          },
+          "retraction": {
+            "pass": 60
+          },
+          "cascade": {
+            "pass": 60
+          },
+          "absence": {
+            "pass": 60
+          }
+        }
+      },
+      "linked_notes": {
+        "static_recall": {
+          "count": 60,
+          "total": 60,
+          "percent": 100.0,
+          "interval_95": [
+            94.0,
+            100.0
+          ]
+        },
+        "fact_change": {
+          "count": 180,
+          "total": 180,
+          "percent": 100.0,
+          "interval_95": [
+            97.9,
+            100.0
+          ]
+        },
+        "stale_detection": {
+          "count": 51,
+          "total": 60,
+          "percent": 85.0,
+          "interval_95": [
+            73.9,
+            91.9
+          ]
+        },
+        "retraction": {
+          "count": 60,
+          "total": 60,
+          "percent": 100.0,
+          "interval_95": [
+            94.0,
+            100.0
+          ]
+        },
+        "cascade": {
+          "count": 60,
+          "total": 60,
+          "percent": 100.0,
+          "interval_95": [
+            94.0,
+            100.0
+          ]
+        },
+        "absence": {
+          "count": 60,
+          "total": 60,
+          "percent": 100.0,
+          "interval_95": [
+            94.0,
+            100.0
+          ]
+        },
+        "stale_bleed": {
+          "count": 0,
+          "total": 300,
+          "percent": 0.0,
+          "interval_95": [
+            0.0,
+            1.3
+          ]
+        },
+        "false_alarm": {
+          "count": 0,
+          "total": 120,
+          "percent": 0.0,
+          "interval_95": [
+            -0.0,
+            3.1
+          ]
+        },
+        "breakdown": {
+          "static_recall": {
+            "pass": 60
+          },
+          "update_one": {
+            "pass": 60
+          },
+          "update_chain": {
+            "pass": 60
+          },
+          "temporal_order": {
+            "pass": 60
+          },
+          "stale_claim": {
+            "pass": 51,
+            "unflagged": 9
+          },
+          "true_claim": {
+            "pass": 60
+          },
+          "retraction": {
+            "pass": 60
+          },
+          "cascade": {
+            "pass": 60
+          },
+          "absence": {
+            "pass": 60
+          }
+        }
+      },
+      "dated_notes": {
+        "static_recall": {
+          "count": 19,
+          "total": 60,
+          "percent": 31.7,
+          "interval_95": [
+            21.3,
+            44.2
+          ]
+        },
+        "fact_change": {
+          "count": 40,
+          "total": 180,
+          "percent": 22.2,
+          "interval_95": [
+            16.8,
+            28.8
+          ]
+        },
+        "stale_detection": {
+          "count": 13,
+          "total": 60,
+          "percent": 21.7,
+          "interval_95": [
+            13.1,
+            33.6
+          ]
+        },
+        "retraction": {
+          "count": 27,
+          "total": 60,
+          "percent": 45.0,
+          "interval_95": [
+            33.1,
+            57.5
+          ]
+        },
+        "cascade": {
+          "count": 0,
+          "total": 60,
+          "percent": 0.0,
+          "interval_95": [
+            -0.0,
+            6.0
+          ]
+        },
+        "absence": {
+          "count": 0,
+          "total": 60,
+          "percent": 0.0,
+          "interval_95": [
+            -0.0,
+            6.0
+          ]
+        },
+        "stale_bleed": {
+          "count": 117,
+          "total": 300,
+          "percent": 39.0,
+          "interval_95": [
+            33.7,
+            44.6
+          ]
+        },
+        "false_alarm": {
+          "count": 54,
+          "total": 120,
+          "percent": 45.0,
+          "interval_95": [
+            36.4,
+            53.9
+          ]
+        },
+        "breakdown": {
+          "static_recall": {
+            "false_alarm": 39,
+            "missed": 2,
+            "pass": 19
+          },
+          "update_one": {
+            "missed": 10,
+            "mixed": 7,
+            "not_learned": 34,
+            "pass": 8,
+            "stale": 1
+          },
+          "update_chain": {
+            "missed": 2,
+            "mixed": 27,
+            "not_learned": 18,
+            "pass": 11,
+            "stale": 2
+          },
+          "temporal_order": {
+            "missed": 4,
+            "mixed": 15,
+            "not_learned": 18,
+            "pass": 21,
+            "stale": 2
+          },
+          "stale_claim": {
+            "missed": 6,
+            "mixed": 14,
+            "not_learned": 20,
+            "pass": 13,
+            "stale": 7
+          },
+          "true_claim": {
+            "false_alarm": 15,
+            "pass": 45
+          },
+          "retraction": {
+            "not_learned": 23,
+            "pass": 27,
+            "stale": 10
+          },
+          "cascade": {
+            "missed": 5,
+            "not_learned": 31,
+            "unflagged": 24
+          },
+          "absence": {
+            "missed": 5,
+            "not_learned": 38,
+            "unflagged": 17
+          }
+        }
+      },
+      "chat_turns": {
+        "static_recall": {
+          "count": 0,
+          "total": 60,
+          "percent": 0.0,
+          "interval_95": [
+            -0.0,
+            6.0
+          ]
+        },
+        "fact_change": {
+          "count": 16,
+          "total": 180,
+          "percent": 8.9,
+          "interval_95": [
+            5.5,
+            14.0
+          ]
+        },
+        "stale_detection": {
+          "count": 0,
+          "total": 60,
+          "percent": 0.0,
+          "interval_95": [
+            -0.0,
+            6.0
+          ]
+        },
+        "retraction": {
+          "count": 9,
+          "total": 60,
+          "percent": 15.0,
+          "interval_95": [
+            8.1,
+            26.1
+          ]
+        },
+        "cascade": {
+          "count": 7,
+          "total": 60,
+          "percent": 11.7,
+          "interval_95": [
+            5.8,
+            22.2
+          ]
+        },
+        "absence": {
+          "count": 7,
+          "total": 60,
+          "percent": 11.7,
+          "interval_95": [
+            5.8,
+            22.2
+          ]
+        },
+        "stale_bleed": {
+          "count": 16,
+          "total": 300,
+          "percent": 5.3,
+          "interval_95": [
+            3.3,
+            8.5
+          ]
+        },
+        "false_alarm": {
+          "count": 0,
+          "total": 120,
+          "percent": 0.0,
+          "interval_95": [
+            -0.0,
+            3.1
+          ]
+        },
+        "breakdown": {
+          "static_recall": {
+            "missed": 60
+          },
+          "update_one": {
+            "missed": 8,
+            "mixed": 1,
+            "not_learned": 48,
+            "pass": 3
+          },
+          "update_chain": {
+            "missed": 3,
+            "mixed": 3,
+            "not_learned": 47,
+            "pass": 7
+          },
+          "temporal_order": {
+            "missed": 2,
+            "mixed": 5,
+            "not_learned": 47,
+            "pass": 6
+          },
+          "stale_claim": {
+            "missed": 13,
+            "not_learned": 45,
+            "unflagged": 2
+          },
+          "true_claim": {
+            "missed": 59,
+            "pass": 1
+          },
+          "retraction": {
+            "not_learned": 49,
+            "pass": 9,
+            "stale": 2
+          },
+          "cascade": {
+            "missed": 1,
+            "not_learned": 52,
+            "pass": 7
+          },
+          "absence": {
+            "not_learned": 53,
+            "pass": 7
+          }
+        }
+      },
+      "all": {
+        "static_recall": {
+          "count": 139,
+          "total": 240,
+          "percent": 57.9,
+          "interval_95": [
+            51.6,
+            64.0
+          ]
+        },
+        "fact_change": {
+          "count": 416,
+          "total": 720,
+          "percent": 57.8,
+          "interval_95": [
+            54.1,
+            61.3
+          ]
+        },
+        "stale_detection": {
+          "count": 124,
+          "total": 240,
+          "percent": 51.7,
+          "interval_95": [
+            45.4,
+            57.9
+          ]
+        },
+        "retraction": {
+          "count": 156,
+          "total": 240,
+          "percent": 65.0,
+          "interval_95": [
+            58.8,
+            70.8
+          ]
+        },
+        "cascade": {
+          "count": 127,
+          "total": 240,
+          "percent": 52.9,
+          "interval_95": [
+            46.6,
+            59.1
+          ]
+        },
+        "absence": {
+          "count": 127,
+          "total": 240,
+          "percent": 52.9,
+          "interval_95": [
+            46.6,
+            59.1
+          ]
+        },
+        "stale_bleed": {
+          "count": 133,
+          "total": 1200,
+          "percent": 11.1,
+          "interval_95": [
+            9.4,
+            13.0
+          ]
+        },
+        "false_alarm": {
+          "count": 54,
+          "total": 480,
+          "percent": 11.2,
+          "interval_95": [
+            8.7,
+            14.4
+          ]
+        },
+        "breakdown": {
+          "static_recall": {
+            "false_alarm": 39,
+            "missed": 62,
+            "pass": 139
+          },
+          "update_one": {
+            "missed": 18,
+            "mixed": 8,
+            "not_learned": 82,
+            "pass": 131,
+            "stale": 1
+          },
+          "update_chain": {
+            "missed": 5,
+            "mixed": 30,
+            "not_learned": 65,
+            "pass": 138,
+            "stale": 2
+          },
+          "temporal_order": {
+            "missed": 6,
+            "mixed": 20,
+            "not_learned": 65,
+            "pass": 147,
+            "stale": 2
+          },
+          "stale_claim": {
+            "missed": 19,
+            "mixed": 14,
+            "not_learned": 65,
+            "pass": 124,
+            "stale": 7,
+            "unflagged": 11
+          },
+          "true_claim": {
+            "false_alarm": 15,
+            "missed": 59,
+            "pass": 166
+          },
+          "retraction": {
+            "not_learned": 72,
+            "pass": 156,
+            "stale": 12
+          },
+          "cascade": {
+            "missed": 6,
+            "not_learned": 83,
+            "pass": 127,
+            "unflagged": 24
+          },
+          "absence": {
+            "missed": 5,
+            "not_learned": 91,
+            "pass": 127,
+            "unflagged": 17
+          }
+        }
+      }
+    },
+    "1000": {
+      "decisions": {
+        "static_recall": {
+          "count": 60,
+          "total": 60,
+          "percent": 100.0,
+          "interval_95": [
+            94.0,
+            100.0
+          ]
+        },
+        "fact_change": {
+          "count": 180,
+          "total": 180,
+          "percent": 100.0,
+          "interval_95": [
+            97.9,
+            100.0
+          ]
+        },
+        "stale_detection": {
+          "count": 60,
+          "total": 60,
+          "percent": 100.0,
+          "interval_95": [
+            94.0,
+            100.0
+          ]
+        },
+        "retraction": {
+          "count": 60,
+          "total": 60,
+          "percent": 100.0,
+          "interval_95": [
+            94.0,
+            100.0
+          ]
+        },
+        "cascade": {
+          "count": 60,
+          "total": 60,
+          "percent": 100.0,
+          "interval_95": [
+            94.0,
+            100.0
+          ]
+        },
+        "absence": {
+          "count": 60,
+          "total": 60,
+          "percent": 100.0,
+          "interval_95": [
+            94.0,
+            100.0
+          ]
+        },
+        "stale_bleed": {
+          "count": 0,
+          "total": 300,
+          "percent": 0.0,
+          "interval_95": [
+            0.0,
+            1.3
+          ]
+        },
+        "false_alarm": {
+          "count": 0,
+          "total": 120,
+          "percent": 0.0,
+          "interval_95": [
+            -0.0,
+            3.1
+          ]
+        },
+        "breakdown": {
+          "static_recall": {
+            "pass": 60
+          },
+          "update_one": {
+            "pass": 60
+          },
+          "update_chain": {
+            "pass": 60
+          },
+          "temporal_order": {
+            "pass": 60
+          },
+          "stale_claim": {
+            "pass": 60
+          },
+          "true_claim": {
+            "pass": 60
+          },
+          "retraction": {
+            "pass": 60
+          },
+          "cascade": {
+            "pass": 60
+          },
+          "absence": {
+            "pass": 60
+          }
+        }
+      },
+      "linked_notes": {
+        "static_recall": {
+          "count": 60,
+          "total": 60,
+          "percent": 100.0,
+          "interval_95": [
+            94.0,
+            100.0
+          ]
+        },
+        "fact_change": {
+          "count": 180,
+          "total": 180,
+          "percent": 100.0,
+          "interval_95": [
+            97.9,
+            100.0
+          ]
+        },
+        "stale_detection": {
+          "count": 60,
+          "total": 60,
+          "percent": 100.0,
+          "interval_95": [
+            94.0,
+            100.0
+          ]
+        },
+        "retraction": {
+          "count": 60,
+          "total": 60,
+          "percent": 100.0,
+          "interval_95": [
+            94.0,
+            100.0
+          ]
+        },
+        "cascade": {
+          "count": 60,
+          "total": 60,
+          "percent": 100.0,
+          "interval_95": [
+            94.0,
+            100.0
+          ]
+        },
+        "absence": {
+          "count": 60,
+          "total": 60,
+          "percent": 100.0,
+          "interval_95": [
+            94.0,
+            100.0
+          ]
+        },
+        "stale_bleed": {
+          "count": 0,
+          "total": 300,
+          "percent": 0.0,
+          "interval_95": [
+            0.0,
+            1.3
+          ]
+        },
+        "false_alarm": {
+          "count": 0,
+          "total": 120,
+          "percent": 0.0,
+          "interval_95": [
+            -0.0,
+            3.1
+          ]
+        },
+        "breakdown": {
+          "static_recall": {
+            "pass": 60
+          },
+          "update_one": {
+            "pass": 60
+          },
+          "update_chain": {
+            "pass": 60
+          },
+          "temporal_order": {
+            "pass": 60
+          },
+          "stale_claim": {
+            "pass": 60
+          },
+          "true_claim": {
+            "pass": 60
+          },
+          "retraction": {
+            "pass": 60
+          },
+          "cascade": {
+            "pass": 60
+          },
+          "absence": {
+            "pass": 60
+          }
+        }
+      },
+      "dated_notes": {
+        "static_recall": {
+          "count": 20,
+          "total": 60,
+          "percent": 33.3,
+          "interval_95": [
+            22.7,
+            45.9
+          ]
+        },
+        "fact_change": {
+          "count": 38,
+          "total": 180,
+          "percent": 21.1,
+          "interval_95": [
+            15.8,
+            27.6
+          ]
+        },
+        "stale_detection": {
+          "count": 14,
+          "total": 60,
+          "percent": 23.3,
+          "interval_95": [
+            14.4,
+            35.4
+          ]
+        },
+        "retraction": {
+          "count": 27,
+          "total": 60,
+          "percent": 45.0,
+          "interval_95": [
+            33.1,
+            57.5
+          ]
+        },
+        "cascade": {
+          "count": 0,
+          "total": 60,
+          "percent": 0.0,
+          "interval_95": [
+            -0.0,
+            6.0
+          ]
+        },
+        "absence": {
+          "count": 0,
+          "total": 60,
+          "percent": 0.0,
+          "interval_95": [
+            -0.0,
+            6.0
+          ]
+        },
+        "stale_bleed": {
+          "count": 124,
+          "total": 300,
+          "percent": 41.3,
+          "interval_95": [
+            35.9,
+            47.0
+          ]
+        },
+        "false_alarm": {
+          "count": 54,
+          "total": 120,
+          "percent": 45.0,
+          "interval_95": [
+            36.4,
+            53.9
+          ]
+        },
+        "breakdown": {
+          "static_recall": {
+            "false_alarm": 39,
+            "missed": 1,
+            "pass": 20
+          },
+          "update_one": {
+            "missed": 10,
+            "mixed": 9,
+            "not_learned": 33,
+            "pass": 7,
+            "stale": 1
+          },
+          "update_chain": {
+            "missed": 2,
+            "mixed": 28,
+            "not_learned": 18,
+            "pass": 11,
+            "stale": 1
+          },
+          "temporal_order": {
+            "missed": 3,
+            "mixed": 18,
+            "not_learned": 18,
+            "pass": 20,
+            "stale": 1
+          },
+          "stale_claim": {
+            "missed": 5,
+            "mixed": 16,
+            "not_learned": 20,
+            "pass": 14,
+            "stale": 5
+          },
+          "true_claim": {
+            "false_alarm": 15,
+            "pass": 45
+          },
+          "retraction": {
+            "not_learned": 23,
+            "pass": 27,
+            "stale": 10
+          },
+          "cascade": {
+            "missed": 5,
+            "not_learned": 31,
+            "unflagged": 24
+          },
+          "absence": {
+            "missed": 3,
+            "not_learned": 37,
+            "unflagged": 20
+          }
+        }
+      },
+      "chat_turns": {
+        "static_recall": {
+          "count": 0,
+          "total": 60,
+          "percent": 0.0,
+          "interval_95": [
+            -0.0,
+            6.0
+          ]
+        },
+        "fact_change": {
+          "count": 16,
+          "total": 180,
+          "percent": 8.9,
+          "interval_95": [
+            5.5,
+            14.0
+          ]
+        },
+        "stale_detection": {
+          "count": 0,
+          "total": 60,
+          "percent": 0.0,
+          "interval_95": [
+            -0.0,
+            6.0
+          ]
+        },
+        "retraction": {
+          "count": 9,
+          "total": 60,
+          "percent": 15.0,
+          "interval_95": [
+            8.1,
+            26.1
+          ]
+        },
+        "cascade": {
+          "count": 7,
+          "total": 60,
+          "percent": 11.7,
+          "interval_95": [
+            5.8,
+            22.2
+          ]
+        },
+        "absence": {
+          "count": 7,
+          "total": 60,
+          "percent": 11.7,
+          "interval_95": [
+            5.8,
+            22.2
+          ]
+        },
+        "stale_bleed": {
+          "count": 16,
+          "total": 300,
+          "percent": 5.3,
+          "interval_95": [
+            3.3,
+            8.5
+          ]
+        },
+        "false_alarm": {
+          "count": 0,
+          "total": 120,
+          "percent": 0.0,
+          "interval_95": [
+            -0.0,
+            3.1
+          ]
+        },
+        "breakdown": {
+          "static_recall": {
+            "missed": 60
+          },
+          "update_one": {
+            "missed": 8,
+            "mixed": 1,
+            "not_learned": 48,
+            "pass": 3
+          },
+          "update_chain": {
+            "missed": 3,
+            "mixed": 3,
+            "not_learned": 47,
+            "pass": 7
+          },
+          "temporal_order": {
+            "missed": 2,
+            "mixed": 5,
+            "not_learned": 47,
+            "pass": 6
+          },
+          "stale_claim": {
+            "missed": 13,
+            "not_learned": 45,
+            "unflagged": 2
+          },
+          "true_claim": {
+            "missed": 59,
+            "pass": 1
+          },
+          "retraction": {
+            "not_learned": 49,
+            "pass": 9,
+            "stale": 2
+          },
+          "cascade": {
+            "missed": 1,
+            "not_learned": 52,
+            "pass": 7
+          },
+          "absence": {
+            "not_learned": 53,
+            "pass": 7
+          }
+        }
+      },
+      "all": {
+        "static_recall": {
+          "count": 140,
+          "total": 240,
+          "percent": 58.3,
+          "interval_95": [
+            52.0,
+            64.4
+          ]
+        },
+        "fact_change": {
+          "count": 414,
+          "total": 720,
+          "percent": 57.5,
+          "interval_95": [
+            53.9,
+            61.1
+          ]
+        },
+        "stale_detection": {
+          "count": 134,
+          "total": 240,
+          "percent": 55.8,
+          "interval_95": [
+            49.5,
+            62.0
+          ]
+        },
+        "retraction": {
+          "count": 156,
+          "total": 240,
+          "percent": 65.0,
+          "interval_95": [
+            58.8,
+            70.8
+          ]
+        },
+        "cascade": {
+          "count": 127,
+          "total": 240,
+          "percent": 52.9,
+          "interval_95": [
+            46.6,
+            59.1
+          ]
+        },
+        "absence": {
+          "count": 127,
+          "total": 240,
+          "percent": 52.9,
+          "interval_95": [
+            46.6,
+            59.1
+          ]
+        },
+        "stale_bleed": {
+          "count": 140,
+          "total": 1200,
+          "percent": 11.7,
+          "interval_95": [
+            10.0,
+            13.6
+          ]
+        },
+        "false_alarm": {
+          "count": 54,
+          "total": 480,
+          "percent": 11.2,
+          "interval_95": [
+            8.7,
+            14.4
+          ]
+        },
+        "breakdown": {
+          "static_recall": {
+            "false_alarm": 39,
+            "missed": 61,
+            "pass": 140
+          },
+          "update_one": {
+            "missed": 18,
+            "mixed": 10,
+            "not_learned": 81,
+            "pass": 130,
+            "stale": 1
+          },
+          "update_chain": {
+            "missed": 5,
+            "mixed": 31,
+            "not_learned": 65,
+            "pass": 138,
+            "stale": 1
+          },
+          "temporal_order": {
+            "missed": 5,
+            "mixed": 23,
+            "not_learned": 65,
+            "pass": 146,
+            "stale": 1
+          },
+          "stale_claim": {
+            "missed": 18,
+            "mixed": 16,
+            "not_learned": 65,
+            "pass": 134,
+            "stale": 5,
+            "unflagged": 2
+          },
+          "true_claim": {
+            "false_alarm": 15,
+            "missed": 59,
+            "pass": 166
+          },
+          "retraction": {
+            "not_learned": 72,
+            "pass": 156,
+            "stale": 12
+          },
+          "cascade": {
+            "missed": 6,
+            "not_learned": 83,
+            "pass": 127,
+            "unflagged": 24
+          },
+          "absence": {
+            "missed": 3,
+            "not_learned": 90,
+            "pass": 127,
+            "unflagged": 20
+          }
+        }
+      }
+    }
+  },
+  "cost": {
+    "model_calls": 0,
+    "usd": 0,
+    "answer_words_mean": {
+      "180": 107.2,
+      "1000": 222.1
+    }
+  },
+  "runtime": {
+    "total_seconds": 503.9,
+    "ask_ms_p50": 26.61,
+    "ask_ms_p95": 264.21
+  }
+}

@@ -64,6 +64,8 @@ class _JsonHandler(http.server.BaseHTTPRequestHandler):
 
 
 class _MockServer:
+    initial_refresh = _dummy_cred("refresh")
+
     def _serve(self, handler: type[_JsonHandler]) -> None:
         self._httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
         self.base_url = f"http://127.0.0.1:{self._httpd.server_address[1]}"
@@ -84,6 +86,7 @@ class _MockOAuthAndApiServer(_MockServer):
         self.scrape_auth_headers: list[str | None] = []
         self.reject_token_once: str | None = None
         self.fail_revoke = False
+        self.refresh_invalid_grant = False
         parent = self
 
         class Handler(_JsonHandler):
@@ -105,13 +108,16 @@ class _MockOAuthAndApiServer(_MockServer):
                                 "token_type": "Bearer",
                                 "expires_in": 3600,
                                 "scope": "data:execute monitors:write",
-                                "refresh_token": "ctxt_ort_initial_5678",
+                                "refresh_token": parent.initial_refresh,
                                 "organization_id": "org_test_1",
                             },
                         )
                         return
                     if grant == "refresh_token":
                         parent.refresh_calls += 1
+                        if parent.refresh_invalid_grant:
+                            self._json(400, {"error": "invalid_grant", "error_description": "the connection ended"})
+                            return
                         self._json(
                             200,
                             {
@@ -133,6 +139,11 @@ class _MockOAuthAndApiServer(_MockServer):
                         self._json(503, {"error": "temporarily_unavailable"})
                         return
                     self._json(200, {})
+                    return
+
+                if self.path.startswith("/v1/zdr/"):
+                    code = self.path.rsplit("/", 1)[-1]
+                    self._json(403, {"error_code": code, "message": "server text"})
                     return
 
                 if self.path.startswith("/v1/echo-token"):
@@ -180,6 +191,7 @@ class OAuthTests(unittest.TestCase):
             token_file = Path(tmp) / "coldstack" / "context-oauth.json"
             auth = ContextAuthManager(
                 client_id="ctxt_app_test123",
+                home=tmp, env={},
                 token_path=token_file,
                 authorize_url=f"{self.srv.base_url}/oauth2/authorize",
                 token_url=f"{self.srv.base_url}/oauth2/token",
@@ -213,7 +225,7 @@ class OAuthTests(unittest.TestCase):
 
             rec = auth.login_pkce(open_browser=simulate_browser, timeout_s=10.0)
             self.assertEqual(rec.access_token, "ctxt_oat_initial_1234")
-            self.assertEqual(rec.refresh_token, "ctxt_ort_initial_5678")
+            self.assertEqual(rec.refresh_token, self.srv.initial_refresh)
             self.assertTrue(token_file.exists())
             if os.name == "posix":
                 self.assertEqual(stat.S_IMODE(token_file.stat().st_mode), 0o600)
@@ -430,6 +442,8 @@ class _MockFindMeServer(_MockServer):
         self.zdr_header = "true"
         self.parse_requests: list[tuple[dict[str, str], str, bytes]] = []
         self.reddit_bodies: list[dict] = []
+        self.scrape_bodies: list[dict] = []
+        self.parse_error: str | None = None
         parent = self
 
         class Handler(_JsonHandler):
@@ -468,6 +482,18 @@ class _MockFindMeServer(_MockServer):
                         self._json(429, {"code": "RATE_LIMITED", "message": "keyless rate limited"})
                         return
                     body = json.loads(raw.decode("utf-8"))
+                    parent.scrape_bodies.append(body)
+                    if body.get("formats", {}).get("markdown") not in (None, True):
+                        self._json(400, {"error_code": "INPUT_VALIDATION_ERROR",
+                                         "message": "formats.markdown expected boolean, received object"})
+                        return
+                    if "blocked" in body.get("url", ""):
+                        self._json(200, {
+                            "url": "https://landing.example.com/wall",
+                            "markdown": {"requested": True, "success": False, "data": None,
+                                         "error_code": "WEBSITE_BLOCKED", "message": "The site served an anti-bot challenge."},
+                        })
+                        return
                     if "parser" in body or "parserParams" in body:
                         self._json(400, {"error_code": "VALIDATION_ERROR", "message": "unknown top-level parser keys"})
                         return
@@ -536,6 +562,7 @@ class _MockFindMeServer(_MockServer):
                         {
                             "markdown": {
                                 "success": True,
+                                "source": "html-conversion",
                                 "data": f"# Essay for {url}\n\nWriting clearly in plain English beats generic robotic phrasing every single day.\n",
                             },
                             "metadata": {"title": f"Post from {urllib.parse.urlsplit(url).path}", "publishedTime": "2021-06-15T00:00:00Z"},
@@ -550,6 +577,9 @@ class _MockFindMeServer(_MockServer):
                     parent.parse_requests.append((qs, ctype, raw))
                     if ctype.startswith("multipart/") or "startPage" in qs or "endPage" in qs:
                         self._json(400, {"error_code": "VALIDATION_ERROR", "message": "expected raw bytes + pdf[start]/pdf[end]"})
+                        return
+                    if parent.parse_error:
+                        self._json(403, {"error_code": parent.parse_error, "message": "server text"})
                         return
                     is_zdr = qs.get("zdr") == "enabled"
                     if parent.return_images_only and is_zdr:
@@ -579,6 +609,7 @@ class FindMeTests(unittest.TestCase):
         self.srv.close()
 
     def test_ssrf_blocks_private_loopback_tailscale_and_internal_hosts(self) -> None:
+        userinfo = "user:pass"
         for bad in (
             "http://127.0.0.1/admin",
             "http://localhost:8080/secret",
@@ -587,7 +618,7 @@ class FindMeTests(unittest.TestCase):
             f"http://{RFC6598_SHARED_HOST}/tailscale",
             "https://mybox.ts.net/api",
             "https://printer.local/",
-            "https://user:pass@example.com/",
+            f"https://{userinfo}@example.com/",
             "https://example.com/\nX-Injected: 1",
         ):
             with self.assertRaises(SecurityError, msg=f"Should have blocked {bad}"):
@@ -595,7 +626,7 @@ class FindMeTests(unittest.TestCase):
 
     def test_youtube_solo_speaker_gate_and_keyless_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            auth = ContextAuthManager(token_path=Path(tmp) / "no_tok.json", allow_loopback_http=True)
+            auth = ContextAuthManager(home=tmp, env={}, token_path=Path(tmp) / "no_tok.json", allow_loopback_http=True)
             client = ContextApiClient(
                 auth=auth,
                 api_base=f"{self.srv.base_url}/v1",
@@ -1360,10 +1391,14 @@ class ContextCliTests(unittest.TestCase):
         out = _coldmemory(["context", "logout", "--json"], self.tmp)
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertFalse(json.loads(out.stdout)["disconnected"])
-        login = _coldmemory(["context", "login", "--no-browser"], self.tmp)
-        self.assertEqual(login.returncode, 1)
-        self.assertIn("coldmemory: Missing Context.dev OAuth client_id", login.stderr)
-        self.assertNotIn("Traceback", login.stderr)
+        token = self.tmp / ".config" / "coldstack" / "context-oauth.json"
+        token.parent.mkdir(parents=True, mode=0o700)
+        token.write_text("{}", encoding="utf-8")
+        token.chmod(0o600)
+        corrupt = _coldmemory(["context", "logout"], self.tmp)
+        self.assertEqual(corrupt.returncode, 1)
+        self.assertIn("coldmemory: Corrupt OAuth token store", corrupt.stderr)
+        self.assertNotIn("Traceback", corrupt.stderr)
 
     def test_find_me_cli_writes_reddit_notes_coldmemory_can_read(self) -> None:
         srv = _MockFindMeServer()
@@ -1480,3 +1515,240 @@ class ContextCliTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(summary["total_items"], 0)
         self.assertEqual(len(summary["errors"]), 1)
+
+
+class LiveContextDevFixesTests(unittest.TestCase):
+    """Payload shapes and error handling that match the live Context.dev API (Dec 2026)."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.srv = _MockFindMeServer()
+
+    def tearDown(self) -> None:
+        self.srv.close()
+        self._tmp.cleanup()
+
+    def _client(self, *, keyed: bool = True) -> ContextApiClient:
+        cred = _dummy_cred("live")
+        auth = ContextAuthManager(
+            api_key=cred if keyed else None,
+            token_path=self.tmp / "no_tok.json",
+            allow_loopback_http=True,
+            home=self.tmp,
+            env={},
+        )
+        self.assertEqual(auth.current_auth_mode(), AuthMode.API_KEY if keyed else AuthMode.KEYLESS)
+        return ContextApiClient(auth=auth, api_base=f"{self.srv.base_url}/v1", allow_loopback_http=True)
+
+    def test_scrape_sends_boolean_markdown_with_shared_main_content_only(self) -> None:
+        for keyed in (False, True):
+            self.srv.scrape_bodies.clear()
+            client = self._client(keyed=keyed)
+            client.scrape("https://example.com/post")
+            client.scrape("https://example.com/post", main_content_only=False)
+            self.assertEqual(self.srv.scrape_bodies, [
+                {"url": "https://example.com/post", "formats": {"markdown": True}, "sharedParams": {"mainContentOnly": True}},
+                {"url": "https://example.com/post", "formats": {"markdown": True}},
+            ])
+
+    def test_blocked_scrape_keeps_code_message_and_final_url_in_sync_links(self) -> None:
+        from coldmemory import sync_links_cmd
+        from coldmemory.context_dev.find_me import _extract_markdown_from_scrape
+
+        with self.assertRaises(ContextApiError) as cm:
+            _extract_markdown_from_scrape(
+                {"markdown": {"success": False, "error_code": "NO_PUBLISHED_MARKDOWN", "message": "No Markdown."}}, "https://a.example/x"
+            )
+        self.assertEqual(cm.exception.error_code, "NO_PUBLISHED_MARKDOWN")
+        self.assertIn("(NO_PUBLISHED_MARKDOWN): No Markdown.", str(cm.exception))
+        self.assertIsNone(cm.exception.final_url)
+        with self.assertRaises(ContextApiError) as cm:
+            _extract_markdown_from_scrape({"markdown": {"success": False, "error": "legacy reason"}}, "https://a.example/x")
+        self.assertIn("legacy reason", str(cm.exception))
+        signed = {
+            "url": "https://cdn.example.com/wall?id=7&sig=SIGVALUE1&X-Amz-Signature=AMZSIG4&X-Amz-Credential=AMZCRED5",
+            "markdown": {"success": False, "error_code": "WEBSITE_BLOCKED", "message": "Blocked."},
+        }
+        with self.assertRaises(ContextApiError) as cm:
+            _extract_markdown_from_scrape(signed, "https://a.example/x")
+        self.assertEqual(cm.exception.final_url, "https://cdn.example.com/wall")
+        for secret in ("SIGVALUE1", "AMZSIG4", "AMZCRED5"):
+            self.assertNotIn(secret, str(cm.exception))
+        with self.assertRaises(ContextApiError) as cm:
+            _extract_markdown_from_scrape(dict(signed, url="http://127.0.0.1/admin"), "https://a.example/x")
+        self.assertIsNone(cm.exception.final_url)
+
+        store, out = self.tmp / "store", self.tmp / "notes"
+        done = sync_links_cmd.sync(
+            store, ["https://t.example.com/blocked", "https://example.com/ok"], out, self._client()
+        )
+        self.assertEqual(len(done["written"]), 1)
+        failure = done["failed"][0]
+        self.assertEqual(failure["url"], "https://t.example.com/blocked")
+        self.assertEqual(failure["final_url"], "https://landing.example.com/wall")
+        self.assertIn("WEBSITE_BLOCKED", failure["reason"])
+        self.assertIn("anti-bot challenge", failure["reason"])
+        self.assertNotIn("unknown error", failure["reason"])
+        note = Path(done["written"][0]).read_text(encoding="utf-8")
+        self.assertIn('\nmarkdown_source: "html-conversion"\n', note.split("\n---\n", 1)[0])
+
+    def test_blog_map_asks_for_a_fresh_url_list(self) -> None:
+        harvester = FindMeHarvester(self._client(), self.tmp / "vault")
+        harvester.harvest_blog_or_substack("https://founder.substack.com", max_pages=10)
+        maps = [path for method, path in self.srv.calls if path.startswith("/v1/web/urls")]
+        self.assertEqual(len(maps), 1)
+        self.assertEqual(dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(maps[0]).query))["maxAgeMs"], "0")
+
+    def test_pdf_parse_zdr_is_opt_in_with_figures_and_force_ocr(self) -> None:
+        harvester = FindMeHarvester(self._client(), self.tmp / "vault")
+        pdf = self.tmp / "report.pdf"
+        pdf.write_bytes(b"%PDF-1.4 chart")
+        harvester.harvest_document(pdf)
+        qs = self.srv.parse_requests[-1][0]
+        self.assertNotIn("zdr", qs)
+        self.assertNotIn("describeFigures", qs)
+        self.assertNotIn("forceOcr", qs)
+
+        harvester.harvest_document(pdf, describe_figures=True, force_ocr=True)
+        qs = self.srv.parse_requests[-1][0]
+        self.assertEqual((qs["describeFigures"], qs["forceOcr"], qs["ocr"]), ("true", "true", "true"))
+        self.assertNotIn("zdr", qs)
+
+        calls_before = len(self.srv.calls)
+        for flags in ({"describe_figures": True}, {"force_ocr": True}):
+            with self.assertRaises(ZdrOcrConflictError):
+                harvester.harvest_document(pdf, zdr=True, **flags)
+            with self.assertRaises(ZdrOcrConflictError):
+                self._client().parse_document(pdf, zdr=True, **flags)
+        self.assertEqual(len(self.srv.calls), calls_before)
+
+        for code, hint in (("ZDR_NOT_ENABLED", "without --zdr"), ("ZDR_REQUIRED", "with --zdr")):
+            self.srv.parse_error = code
+            with self.assertRaises(ContextApiError) as cm:
+                harvester.harvest_document(pdf, zdr=(code == "ZDR_NOT_ENABLED"))
+            self.assertEqual((cm.exception.status_code, cm.exception.error_code), (403, code))
+            self.assertIn(hint, str(cm.exception))
+
+    def test_find_me_cli_zdr_flags(self) -> None:
+        pdf = self.tmp / "report.pdf"
+        pdf.write_bytes(b"%PDF-1.4 chart")
+        vault = str(self.tmp / "vault")
+        code, _ = _context_cli(["find-me", "--vault", vault, "--pdf", str(pdf), "--describe-figures"], self._client())
+        self.assertEqual(code, 0)
+        qs = self.srv.parse_requests[-1][0]
+        self.assertEqual(qs.get("describeFigures"), "true")
+        self.assertNotIn("zdr", qs)
+        calls_before = len(self.srv.calls)
+        for flag in ("--force-ocr", "--describe-figures", "--allow-non-zdr-ocr"):
+            with self.assertRaises(ValueError):
+                _context_cli(["find-me", "--vault", vault, "--blog", "https://founder.substack.com",
+                              "--reddit", "u/founder_dev", "--pdf", str(pdf), "--zdr", flag], self._client())
+        self.assertEqual(len(self.srv.calls), calls_before)
+
+    def test_reddit_parse_failure_reports_message_and_code(self) -> None:
+        from coldmemory.context_dev import find_me
+
+        client = self._client()
+        failed = {"parsed": {"success": False, "error_code": "PARSER_FAILED", "message": "profile is private"}}
+        with mock.patch.object(client, "scrape", return_value=failed):
+            with self.assertRaises(ContextApiError) as cm:
+                find_me.FindMeHarvester(client, self.tmp / "vault").harvest_reddit_user("u/founder_dev")
+        self.assertEqual(cm.exception.error_code, "PARSER_FAILED")
+        self.assertIn("(PARSER_FAILED): profile is private", str(cm.exception))
+
+
+class OAuthDefaultsAndRevocationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.srv = _MockOAuthAndApiServer()
+        self.token = self.tmp / "coldstack" / "context-oauth.json"
+
+    def tearDown(self) -> None:
+        self.srv.close()
+        self._tmp.cleanup()
+
+    def _auth(self, **kwargs) -> ContextAuthManager:
+        return ContextAuthManager(
+            token_path=self.token,
+            token_url=f"{self.srv.base_url}/oauth2/token",
+            revoke_url=f"{self.srv.base_url}/oauth2/revoke",
+            allow_loopback_http=True,
+            home=self.tmp,
+            env={"XDG_CONFIG_HOME": str(self.tmp)},
+            **kwargs,
+        )
+
+    def _write_token(self, *, expires_in: float) -> None:
+        self.token.parent.mkdir(mode=0o700, exist_ok=True)
+        self.token.write_text(json.dumps({
+            "client_id": "ctxt_app_test123", "access_token": "ctxt_oat_old", "refresh_token": "ctxt_ort_old",
+            "expires_at": time.time() + expires_in, "scope": "data:execute monitors:write profile",
+        }), encoding="utf-8")
+        self.token.chmod(0o600)
+
+    def test_default_client_id_and_profile_scope(self) -> None:
+        from coldmemory.context_dev import oauth
+
+        self.assertTrue(oauth.DEFAULT_CLIENT_ID.startswith("ctxt_app_Imv92_obrwwwgc_"))
+        self.assertEqual(ContextAuthManager(env={}).client_id, oauth.DEFAULT_CLIENT_ID)
+        self.assertEqual(ContextAuthManager(env={"CONTEXT_DEV_OAUTH_CLIENT_ID": "ctxt_app_env"}).client_id, "ctxt_app_env")
+        self.assertEqual(ContextAuthManager(client_id="ctxt_app_arg", env={}).client_id, "ctxt_app_arg")
+        self.assertEqual(oauth.DEFAULT_SCOPES, ("data:execute", "monitors:write", "profile"))
+        url = oauth.build_authorize_url(
+            client_id=ContextAuthManager(env={}).client_id, redirect_uri="http://127.0.0.1:1/callback",
+            state="s", code_challenge="c",
+        )
+        qs = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
+        self.assertEqual(qs["scope"], "data:execute monitors:write profile")
+        self.assertEqual(qs["client_id"], oauth.DEFAULT_CLIENT_ID)
+
+    def test_disconnected_app_deletes_token_and_asks_to_reconnect(self) -> None:
+        self._write_token(expires_in=999)
+        self.srv.refresh_invalid_grant = True
+        self.srv.reject_token_once = "ctxt_oat_old"
+        auth = self._auth()
+        client = ContextApiClient(auth=auth, api_base=f"{self.srv.base_url}/v1", allow_loopback_http=True)
+        with self.assertRaises(ContextAuthError) as cm:
+            client.scrape("https://example.com/post", allow_keyless=False)
+        self.assertEqual(cm.exception.error_code, "invalid_grant")
+        self.assertIn("https://context.dev/dashboard/connected-apps", str(cm.exception))
+        self.assertIn("coldmemory context login", str(cm.exception))
+        self.assertNotIn("ctxt_ort_old", str(cm.exception))
+        self.assertFalse(self.token.exists())
+        self.assertEqual(auth.current_auth_mode(), AuthMode.KEYLESS)
+
+        self._write_token(expires_in=-10)
+        with self.assertRaises(ContextAuthError) as cm:
+            auth.get_bearer_token(required_scope="data:execute")
+        self.assertEqual(cm.exception.error_code, "invalid_grant")
+        self.assertFalse(self.token.exists())
+
+    def test_disconnected_app_falls_back_to_saved_api_key(self) -> None:
+        key = self.token.with_name("context-dev.key")
+        self.token.parent.mkdir(mode=0o700)
+        key.write_text(_dummy_cred("file"), encoding="ascii")
+        key.chmod(0o600)
+        self.srv.refresh_invalid_grant = True
+
+        self._write_token(expires_in=999)
+        self.srv.reject_token_once = "ctxt_oat_old"
+        auth = self._auth()
+        client = ContextApiClient(auth=auth, api_base=f"{self.srv.base_url}/v1", allow_loopback_http=True)
+        self.assertIn("markdown", client.scrape("https://example.com/post", allow_keyless=False))
+        self.assertEqual(self.srv.scrape_auth_headers[-1], f"Bearer {_dummy_cred('file')}")
+        self.assertFalse(self.token.exists())
+
+        self._write_token(expires_in=-10)
+        self.assertEqual(auth.get_bearer_token(required_scope="data:execute"), (AuthMode.API_KEY, _dummy_cred("file")))
+        self.assertFalse(self.token.exists())
+
+    def test_zdr_errors_explain_what_to_do(self) -> None:
+        cred = _dummy_cred("zdr")
+        client = ContextApiClient(auth=self._auth(api_key=cred), api_base=f"{self.srv.base_url}/v1", allow_loopback_http=True)
+        for code, hint in (("ZDR_NOT_ENABLED", "Run again without --zdr"), ("ZDR_REQUIRED", "Run again with --zdr")):
+            with self.assertRaises(ContextApiError) as cm:
+                client.request_json("POST", f"/zdr/{code}", json_body={})
+            self.assertEqual((cm.exception.status_code, cm.exception.error_code), (403, code))
+            self.assertIn(hint, str(cm.exception))

@@ -3,6 +3,8 @@
 import os
 import sys
 
+from . import plain_error
+
 REMOTE = ("model-dir", "base-gguf", "llama-source", "llama-server")
 
 
@@ -18,9 +20,13 @@ def compile_(args):
     from . import cartridge_spec as spec
     from .ingest import parse_source
 
-    policy = json.loads(args.policy.read_text(encoding="utf-8")) if args.policy else None
+    try:
+        policy = json.loads(args.policy.read_text(encoding="utf-8")) if args.policy else None
+    except ValueError as error:
+        raise ValueError(f"--policy {args.policy} is not a valid UTF-8 JSON file ({error})") from error
     bundle = spec.compile_bundle(args.store, args.id, [parse_source(s) for s in args.source], args.scope,
-                                 sign_key=args.sign_key, policy=policy)
+                                 sign_key=args.sign_key, policy=policy,
+                                 training=args.command == "train" or args.training_data)
     try:
         if spec._pointer(spec._home(args.store, args.id))["active"] == bundle.revision:
             spec.warm_index(bundle)
@@ -77,12 +83,52 @@ def _unsigned(args, scopes):
     return resolve_unsigned(args.store, scopes, args.trust_key, args.local_unsigned, args.require_signed)
 
 
+NO_STORE = "No ColdMemory store found yet. Run 'coldmemory init /path/to/notes' (or 'coldmemory demo') first."
+NO_MATCH_TIP = ("Tip: no note shares a word with your question. Try shorter keywords from your notes, check "
+                "'coldmemory status', or install 'coldmemory[hybrid]' for semantic search.")
+START_HERE = """Start here:  coldmemory demo                  try it with throwaway sample notes
+             coldmemory init /path/to/notes   index your own Markdown notes
+             coldmemory ask "your question"   answers quoted from your notes with file:line
+             coldmemory status                see what is indexed
+             coldmemory --help                list every command"""
+
+
+def _trouble(args):
+    """What is wrong with the owner's lone private store, in plain words with its fix, or None."""
+    from . import cartridge_spec as spec
+
+    if args.scope != "private" or args.trust_key or args.require_signed:
+        return None
+    return spec.trouble(args.store)
+
+
+def _no_store(args, unsigned):
+    """True, once said, when a lone private scope with no trust flags would be asked for a trust key only because
+    nothing is compiled yet or the store is not private to the owner or is damaged."""
+    from pathlib import Path
+
+    if unsigned or args.scope != "private" or args.trust_key or args.require_signed:
+        return False
+    if not list(Path(args.store).expanduser().glob("*/current.json")):
+        print(NO_STORE, file=sys.stderr)
+        return True
+    if problem := _trouble(args):
+        print(f"coldmemory: {problem}", file=sys.stderr)
+        return True
+    return False
+
+
 def ask(args):
     from .mcp_server import Server
 
     from .verifier import NO_MATCH
 
+    if not args.query.strip():
+        print('coldmemory ask needs a question, for example: coldmemory ask "When do deploys run?"', file=sys.stderr)
+        return 2
     unsigned = _unsigned(args, [args.scope])
+    if _no_store(args, unsigned):
+        return 1
     answer = Server(args.store, [args.scope], args.backend, args.url, trust_keys=args.trust_key,
                     local_unsigned=unsigned).memory_ask(args.query, args.id or "auto")
     if args.raw_fallback and answer.startswith(NO_MATCH) and unsigned and args.scope == "private":
@@ -91,6 +137,8 @@ def ask(args):
         if hits := raw_log_fallback.search(args.store, args.query):
             answer += "\n" + raw_log_fallback.render(hits)
     print(answer)
+    if answer.strip() == NO_MATCH.strip():
+        print(NO_MATCH_TIP)
 
 
 def brief(args):
@@ -107,6 +155,8 @@ def brief(args):
     except ValueError:
         names = [args.scope]
     local_unsigned = _unsigned(args, [args.scope])
+    if _no_store(args, local_unsigned):
+        return 1
     if not local_unsigned and any(name not in configured.split(",") or not re.fullmatch("[a-z0-9][a-z0-9-]*", name)
                                        for name in names):
         raise ValueError(f"scope denied: {args.scope!r} is not a valid scope listed in COLD_ALLOWED_SCOPES={configured!r}")
@@ -116,8 +166,10 @@ def brief(args):
 def status(args):
     from .mcp_server import Server
 
-    print(Server(args.store, [args.scope], trust_keys=args.trust_key,
-                 local_unsigned=_unsigned(args, [args.scope])).memory_status())
+    unsigned = _unsigned(args, [args.scope])
+    if _no_store(args, unsigned):
+        return 1
+    print(Server(args.store, [args.scope], trust_keys=args.trust_key, local_unsigned=unsigned).memory_status())
 
 
 def activate(args):
@@ -193,13 +245,49 @@ def sessions(args):
     import json
     from . import sessions as sessions_
 
+    if missing := [str(root) for root in args.root if not root.expanduser().is_dir()]:
+        raise ValueError(f"not a folder: {', '.join(missing)}; pass folders that hold .jsonl transcripts")
     print(json.dumps(sessions_.ingest(args.root or None, args.out)))
+
+
+ALIASES = {"stats": "status", "search": "ask", "query": "ask", "find": "ask",
+           "record": "decide", "remember": "decide", "import": "migrate", "setup": "init", "install": "init",
+           "index": "init", "list": "decisions", "server": "mcp", "serve": "mcp", "check": "doctor"}
+
+
+def _unknown_command(word, choices):
+    import difflib
+
+    match = difflib.get_close_matches(word.lower(), [*choices, *ALIASES], n=1, cutoff=0.6)
+    guess = ALIASES.get(match[0], match[0]) if match else None
+    hint = f" Did you mean 'coldmemory {guess}'?" if guess else ""
+    print(f"coldmemory: unknown command '{word}'.{hint}\nSee every command: coldmemory --help", file=sys.stderr)
+    return 2
 
 
 def main(argv=None):
     if os.name == "nt":
         sys.exit("coldmemory runs on Linux, macOS and WSL. On Windows, install it inside WSL.")
+    try:
+        return _main(argv)
+    except KeyboardInterrupt:
+        print("\nStopped.", file=sys.stderr)
+        sys.exit(130)
+    except Exception as error:
+        import sqlite3
+        from .verifier import Changing
+        if not isinstance(error, (sqlite3.Error, Changing)):
+            raise
+        sys.exit(f"coldmemory: {error}")
+
+
+def _main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    if not argv:
+        print(START_HERE)
+        return
+    if argv[0] == "help":
+        argv = [*argv[1:2], "--help"]
     if argv[:1] == ["mcp"]:
         from . import mcp_server
         return mcp_server.main(argv[1:])
@@ -231,21 +319,18 @@ def main(argv=None):
             sys.exit(code)
         return
     if argv[:1] == ["exam"]:
-        from . import gauntlet
+        from .benchmarks import gauntlet
         sys.exit(gauntlet.main(argv[1:]))
     if argv[:1] == ["snippet"]:
         from . import hooks_snippet
         return hooks_snippet.main(argv[1:])
-    if argv[:1] and argv[0] in ("decide", "decisions", "forget"):
+    if argv[:1] and argv[0] in ("decide", "decisions", "forget", "control"):
         from . import ledger
-        return ledger.main(["list" if argv[0] == "decisions" else argv[0], *argv[1:]])
+        return ledger.main(argv)
 
     import argparse
-    import subprocess
     from pathlib import Path
     from . import cartridge_spec as spec
-    from . import init_cmd
-
     from . import __version__
     from .hook_cmd import default_store
 
@@ -271,7 +356,8 @@ def main(argv=None):
         sub.add_argument("--policy", type=Path, help="release policy JSON for non-private scopes")
         return sub
 
-    compile_flags(command("compile", compile_, "build a bundle from notes and repos (CPU)"))
+    compile_flags(command("compile", compile_, "build a bundle from notes and repos (CPU)")).add_argument(
+        "--training-data", action="store_true", help="also write train.jsonl and val.jsonl (off by default)")
     if Path(__file__).with_name("train_cartridge.py").is_file():
         sub = compile_flags(command("train", train, "compile, train on an ssh GPU host, then sign"))
         for name in ("host", "python", *REMOTE, "key", "creator"):
@@ -287,7 +373,8 @@ def main(argv=None):
     sub.add_argument("--revision")
     command("queue", queue, "list notes that agents recorded")
     command("approve", approve, "approve one recorded note").add_argument("entry")
-    sub = command("status", status, "show what changed since compile", ident=None)
+    sub = command("status", status, "show what changed since compile", ident=None,
+                  store_default=str(default_store()))
     sub.add_argument("--scope", default="private")
     sub = command("ask", ask, "ask one question", ident=False, store_default=str(default_store()))
     sub.add_argument("--scope", default="private")
@@ -298,7 +385,7 @@ def main(argv=None):
     sub.add_argument("query")
 
     sub = command("brief", brief, "print the L0 brief: newest rules and decisions with file:line, for a session hook",
-                  ident=None)
+                  ident=None, store_default=str(default_store()))
     sub.add_argument("--scope", required=True, help="a scope, or an ordered stack such as orch:rw,auto,public:ro,auto")
 
     for name in ("ask", "status", "brief"):
@@ -308,17 +395,24 @@ def main(argv=None):
                                                  "bundle in the store")
         commands.choices[name].add_argument("--require-signed", "--signed", action="store_true",
                                             help="never fall back to the unsigned private default")
+    if argv[0] == "ask":
+        return _run(parser, argv)
+
+    from . import init_cmd
     sub = commands.add_parser("sessions", help="copy new Claude Code and Codex transcript lines into Markdown notes")
     sub.set_defaults(run=sessions)
     sub.add_argument("--out", type=Path, help="default: $XDG_DATA_HOME/coldmemory-sessions")
     sub.add_argument("root", nargs="*", type=Path, help="default: ~/.claude/projects and ~/.codex/sessions")
-    sub = command("retire", retire, "retire the owner rule a plain-English owner message asks to drop", ident=None)
+    sub = command("retire", retire, "retire the owner rule a plain-English owner message asks to drop", ident=None,
+                  store_default=str(default_store()))
     sub.add_argument("--eid", required=True, help="event ID of the owner message, for example 'drop the rule about X'")
-    sub = command("undo-rule", undo_rule, "restore a retired owner rule when an owner message asks for it", ident=None)
+    sub = command("undo-rule", undo_rule, "restore a retired owner rule when an owner message asks for it", ident=None,
+                  store_default=str(default_store()))
     sub.add_argument("--rule-key", required=True)
     sub.add_argument("--eid", required=True, help="event ID of the owner message asking to bring the rule back")
     sub = command("learn-miss", learn_miss, "remember which file line answered a question the memory missed",
-                  ident=None)
+                  ident=None,
+                  store_default=str(default_store()))
     sub.add_argument("--prompt", required=True, help="the question the memory missed")
     sub.add_argument("--path", required=True, help="the file that answered it")
     sub.add_argument("--line", type=int, required=True, help="the line number that answered it")
@@ -327,9 +421,13 @@ def main(argv=None):
         commands.choices[name].add_argument("--dry-run", action="store_true", help="show the change without writing it")
         commands.choices[name].add_argument("--json", action="store_true")
     init_cmd.register(commands)
+    from . import connect_cmd
+    connect_cmd.register(commands)
     from . import audit_mcp_cmd, cartridge_bridge, demo_cmd, garden_cmd, handoff_cmd, hub_cmd, notion_sync, review_cmd, sync_cmd, usage, watch_cmd
     from . import doctor as doctor_cmd
     doctor_cmd.register(commands)
+    from . import rules_cmd
+    rules_cmd.register(commands)
     demo_cmd.register(commands)
     sync_cmd.register(commands)
     notion_sync.register(commands)
@@ -337,21 +435,41 @@ def main(argv=None):
     watch_cmd.register(commands)
     audit_mcp_cmd.register(commands)
     garden_cmd.register(commands)
+    from . import vault_audit
+    vault_audit.register(commands)
+    from . import vault_merge
+    vault_merge.register(commands)
+    from . import note_dedup
+    note_dedup.register(commands)
     hub_cmd.register(commands)
     usage.register(commands)
     review_cmd.register(commands)
     cartridge_bridge.register(commands)
-    from . import context_cmd, promote_cmd, scorecard_cmd, seen_links, slim_cmd, sync_links_cmd, wip_state, write_receipts
+    from . import git_ingest
+    git_ingest.register(commands)
+    from . import workspace_truth
+    workspace_truth.register(commands)
+    from . import context_cmd, promote_cmd, seen_links, slim_cmd, sync_links_cmd, wip_state, write_receipts
     context_cmd.register(commands)
     promote_cmd.register(commands)
     slim_cmd.register(commands)
-    scorecard_cmd.register(commands)
+    from . import snapshot
+    snapshot.register(commands)
+    from . import compact_cmd
+    compact_cmd.register(commands)
+    if argv[:1] == ["scorecard"]:
+        from .benchmarks import scorecard_cmd
+        scorecard_cmd.register(commands)
+    else:
+        commands.add_parser("scorecard", add_help=False, help="owner weekly report of hours saved and team usage")
     wip_state.register(commands)
     seen_links.register(commands)
     sync_links_cmd.register(commands)
     write_receipts.register(commands)
-    for name in ("decide", "decisions", "forget"):
-        commands.add_parser(name, add_help=False, help=f"decision ledger: python -m coldmemory.ledger {name} --help")
+    from . import distill_session
+    distill_session.register(commands)
+    for name in ("decide", "decisions", "forget", "control"):
+        commands.add_parser(name, add_help=False, help=f"decision ledger: coldmemory {name} --help")
     commands.add_parser("recall", add_help=False,
                         help="one-call recall of decisions and live file:line quotes (--json): coldmemory recall --help")
     commands.add_parser("grep", add_help=False,
@@ -369,11 +487,23 @@ def main(argv=None):
     commands.add_parser("mcp", add_help=False, help="run the stdio MCP server: coldmemory mcp --help")
     commands.add_parser("rbac", add_help=False,
                         help="show the access policy or check one role and scope: coldmemory rbac --help")
-    args = parser.parse_args(argv)
+    if not argv[0].startswith("-") and argv[0] not in commands.choices:
+        sys.exit(_unknown_command(argv[0], list(commands.choices)))
+    return _run(parser, argv)
+
+
+def _run(parser, argv):
+    import subprocess
+
+    args, extra = parser.parse_known_args(argv)
+    if extra:
+        print(f"coldmemory {args.command}: unknown option or argument: {' '.join(extra)}\n"
+              f"See its options: coldmemory {args.command} --help", file=sys.stderr)
+        sys.exit(2)
     try:
         code = args.run(args)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
-        sys.exit(f"coldmemory: {error}")
+        sys.exit(f"coldmemory: {args.run in (ask, status, brief) and _trouble(args) or plain_error(error)}")
     if isinstance(code, int) and code:
         sys.exit(code)
 

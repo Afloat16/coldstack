@@ -335,11 +335,6 @@ def _format_decision_entry(d, base):
     return core, reasons
 
 
-def _format_decision(d, base):
-    core, reasons = _format_decision_entry(d, base)
-    return "\n".join([core, *reasons])
-
-
 def _trim_to_budget(header_lines, sections, max_tokens, footer=True):
     """Assemble pre-scrubbed sections in priority order while staying strictly within max_tokens.
 
@@ -510,12 +505,12 @@ def build_handoff(
 
         if folder.is_dir():
             rules = owner_memory.rules(folder) if fresh_thread else []
-            loaded = ledger.load(folder)
+            loaded = ledger.owner_decisions(folder)
             decisions = sorted(loaded, key=lambda d: (1 if d.locked else 0, d.decided, d.key), reverse=True)
             raw_turns = ledger._turns(folder)[-5:]
             turns_rel = os.path.relpath(folder / "turns.jsonl", store_path)
             for row in reversed(raw_turns):
-                txt = redact.scrub(str(row.get("quote", ""))).strip()
+                txt = redact.scrub(ledger._visible(str(row.get("quote", "")))).strip()
                 when = str(row.get("when", ""))[:16].replace("T", " ")
                 line_no = row.get("line")
                 if txt:

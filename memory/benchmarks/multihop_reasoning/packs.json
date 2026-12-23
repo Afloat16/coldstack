@@ -1,0 +1,149 @@
+[
+ {"name": "agency-retainers", "unknown": ["Zorbex Group", "Kesterline Bakery"], "split": "dev",
+  "log": "account sync",
+  "two": {
+   "a": ["Barden Labs", "Barden Foods", "Corwick Freight", "Daltmere Media", "Ostford Retail", "Pelgrave Optics", "Rudhurst Energy", "Tarvale Textiles", "Ulridge Marine", "Vernstead Paper", "Wilquist Health", "Yormoor Robotics", "Zanbury Labs", "Calland Tools", "Dorrick Studios", "Ferngate Bikes", "Holby Ceramics", "Istmore Travel", "Junvane Coffee"],
+   "b": ["Plan Basic", "Plan Pro", "Plan Scale", "Plan Studio", "Plan Flex"],
+   "link": ["{a} is on {b}.", "We signed {a} on {b}.", "{a} picked {b} for this year."],
+   "change": ["{a} switched from {old} to {b}.", "{a} moved to {b}; {old} ended the same day.", "{a} is no longer on {old}. They are on {b} now."],
+   "end": "{a} cancelled {old} and has no plan now.",
+   "none": "{a} signed the paperwork but has not picked a plan yet.",
+   "facts": [
+    {"title": "{b}", "line": "{b} includes a {v} SLA.", "values": ["48-hour", "24-hour", "8-hour", "4-hour", "72-hour"]},
+    {"title": "{b}", "line": "{b} costs {v} a month.", "values": ["$199", "$499", "$1,250", "$2,400", "$640"],
+     "updated": "{b} costs {v} a month (updated from {old} in December).", "before": "$399"},
+    {"title": "Discount rules", "line": "{b}: {v}.", "values": ["up to 5% with a note from sales", "never offer a discount", "10% only on a yearly deal", "ask the founders first", "one free month, nothing else"]}],
+   "ask": [
+    ["What SLA, price and discount rules currently apply to {a}?", [0, 1, 2]],
+    ["How much does {a} cost per month?", [1]],
+    ["What SLA do we owe {a}?", [0]],
+    ["Are we allowed to give {a} a discount?", [2]],
+    ["What SLA does {a} have and what does it cost a month?", [0, 1]]],
+   "chatter": ["{a} asked whether a discount is possible.", "{a} liked the new report layout.", "{a} wants the SLA explained in the next call."]},
+  "three": {
+   "a": ["Project Lantern", "Project Marlin", "Project Saffron", "Project Tundra", "Project Walnut", "Project Yonder", "Project Cobalt", "Project Juniper", "Project Ember", "Project Quarry", "Project Fathom", "Project Hollow"],
+   "b": ["Squad Heron", "Squad Otter", "Squad Lynx", "Squad Badger"],
+   "c": ["Dana Reyes", "Omar Haddad", "Priya Nair", "Lukas Brandt"],
+   "ab": ["{a} is run by {b}.", "{b} delivers {a}.", "{a} went to {b} at kickoff."],
+   "ab_change": ["{a} was handed over from {old} to {b}.", "{b} took over {a} from {old}."],
+   "bc": ["{b} is led by {c}.", "{c} heads {b}."],
+   "facts": [
+    {"title": "Sign-off limits", "line": "{c} can sign off spend up to {v}.", "values": ["$2,000", "$7,500", "$15,000", "$30,000"]},
+    {"title": "{c}", "line": "Never book {c} for client calls {v}.", "values": ["before 10am", "on Fridays", "after 4pm", "during school holidays"]}],
+   "ask": [
+    ["How much spend can the lead on {a} sign off?", [0]],
+    ["When should we never book client calls with the lead of {a}?", [1]],
+    ["What is the spend sign-off limit for whoever heads the squad running {a}?", [0]]],
+   "chatter": ["{a} needs a new kickoff deck.", "Spend on {a} looked normal last week."]}},
+
+ {"name": "engineering-services", "unknown": ["tensor-proxy", "mailbox-cleaner"], "split": "dev",
+  "log": "engineering standup",
+  "two": {
+   "a": ["billing-api", "search-api", "media-worker", "ledger-sync", "auth-gateway", "export-worker", "notify-hub", "quota-service", "report-builder", "session-store", "webhook-relay", "image-resizer", "audit-trail", "invoice-mailer", "geo-lookup", "price-feed", "stock-mirror", "tax-engine", "user-profile"],
+   "b": ["Postgres 16", "Redis 7", "ClickHouse 24", "MongoDB 8", "Cassandra 5"],
+   "link": ["{a} stores its data in {b}.", "{a} runs on {b}.", "We built {a} on top of {b}."],
+   "change": ["{a} migrated from {old} to {b}.", "{a} now uses {b} instead of {old}.", "We replaced {old} with {b} in {a}."],
+   "end": "{a} dropped {old} and keeps no data any more.",
+   "none": "{a} has no datastore yet, the choice is open.",
+   "facts": [
+    {"title": "{b}", "line": "{b} backups run {v}.", "values": ["every night at 02:00", "every six hours", "each Sunday at 04:30", "hourly on the hour", "twice a day"]},
+    {"title": "{b}", "line": "{b} keeps snapshots for {v}.", "values": ["35 days", "7 days", "90 days", "14 days", "21 days"],
+     "updated": "{b} keeps snapshots for {v} (raised from {old} in November).", "before": "10 days"},
+    {"title": "Datastore upgrade rules", "line": "{b}: {v}.", "values": ["upgrade only in the Tuesday window", "never upgrade without a replica", "two reviewers for every upgrade", "upgrade staging a week earlier", "freeze upgrades in December"]}],
+   "ask": [
+    ["What backup schedule, snapshot retention and upgrade rules apply to {a}?", [0, 1, 2]],
+    ["How long are snapshots kept for {a}?", [1]],
+    ["When do backups run for {a}?", [0]],
+    ["What rule do I follow when upgrading the datastore behind {a}?", [2]],
+    ["When are backups taken for {a} and how long do we keep the snapshots?", [0, 1]]],
+   "chatter": ["{a} had a slow deploy yesterday.", "Someone asked about backups for {a}.", "{a} logs are too noisy."]},
+  "three": {
+   "a": ["the Atlas repo", "the Beacon repo", "the Cinder repo", "the Drift repo", "the Echo repo", "the Flint repo", "the Grove repo", "the Harbor repo", "the Iris repo", "the Jetty repo", "the Kestrel repo", "the Lumen repo"],
+   "b": ["Team Curlew", "Team Plover", "Team Siskin", "Team Wren"],
+   "c": ["Mei Tanaka", "Tom Okafor", "Ines Duarte", "Viktor Lund"],
+   "ab": ["{b} owns {a}.", "{a} belongs to {b}.", "{b} maintains {a}."],
+   "ab_change": ["Ownership of {a} moved from {old} to {b}.", "{b} took {a} over from {old}."],
+   "bc": ["{c} is the on-call lead for {b}.", "The on-call lead for {b} is {c}."],
+   "facts": [
+    {"title": "Paging rules", "line": "Page {c} {v}.", "values": ["by phone, never by chat", "through the pager app only", "by text message first", "only for data loss at night"]},
+    {"title": "{c}", "line": "{c} approves production deploys {v}.", "values": ["until 3pm", "on weekdays only", "after a green canary", "with a rollback plan attached"]}],
+   "ask": [
+    ["How do I page the on-call lead for {a}?", [0]],
+    ["Under what condition does the on-call lead for {a} approve production deploys?", [1]],
+    ["What are the paging and production deploy approval rules for {a}?", [0, 1]]],
+   "chatter": ["{a} needs its README refreshed.", "A flaky test in {a} was skipped."]}},
+
+ {"name": "agency-media", "unknown": ["Oakhelm Watches", "Pinnacle Soaps"], "split": "heldout",
+  "log": "media desk notes",
+  "two": {
+   "a": ["Halden Outdoors", "Halden Interiors", "Marlowe & Finch", "Brightkeel", "Cedarline Hotels", "Novastead", "Quillmark Press", "Ravensby Cycles", "Solbeck Skincare", "Thornwell Kitchens", "Umberfield", "Westering Boats", "Ashgrove Toys", "Birchholt Cider", "Clearpath Tutors", "Dovecote Linens", "Eastmoor Garden", "Foxglove Pets", "Greywater Spas"],
+   "b": ["the Copper tier", "the Silver tier", "the Cobalt tier", "the Platinum tier", "the Onyx tier"],
+   "link": ["{a} sits in {b}.", "Contract signed: {a}, {b}.", "{a} bought into {b} this spring."],
+   "change": ["{a} upgraded out of {old} and into {b}.", "As of today {a} is in {b}, not {old}.", "{a} left {old} for {b}."],
+   "end": "{a} walked away from {old} and is not in any tier.",
+   "none": "{a} is still comparing tiers and has chosen none.",
+   "facts": [
+    {"title": "Reporting cadence", "line": "Clients in {b} get a performance report {v}.", "values": ["once a quarter", "every other Monday", "on the first of the month", "every Thursday", "at campaign end"]},
+    {"title": "{b}", "line": "{b} carries a management fee of {v} of ad spend.", "values": ["18%", "15%", "12%", "9%", "21%"],
+     "updated": "{b} carries a management fee of {v} of ad spend, down from {old} since October.", "before": "25%"},
+    {"title": "Revision policy", "line": "{b} - {v}", "values": ["two rounds of edits per asset", "four rounds of edits per asset", "unlimited edits inside 10 days", "edits billed by the hour", "one round of edits per asset"]}],
+   "ask": [
+    ["Summarise the reporting cadence, management fee and revision policy for {a}.", [0, 1, 2]],
+    ["What management fee are we charging {a}?", [1]],
+    ["How often should {a} receive a performance report?", [0]],
+    ["{a} sent back more edits. What does our revision policy say for them?", [2]],
+    ["What fee percentage and report frequency does {a} get?", [0, 1]]],
+   "chatter": ["{a} sent over new brand photos.", "Call with {a} about their report got moved.", "{a} questioned an invoice line."]},
+  "three": {
+   "a": ["the Winterlight campaign", "the Firstbloom campaign", "the Longtable campaign", "the Nightmarket campaign", "the Openwater campaign", "the Paperplane campaign", "the Redthread campaign", "the Slowroast campaign", "the Tidepool campaign", "the Underpass campaign", "the Voyager campaign", "the Wildflour campaign"],
+   "b": ["Pod Juno", "Pod Vesta", "Pod Ceres", "Pod Pallas"],
+   "c": ["Aisha Karim", "Noah Feld", "Clara Voss", "Sofia Rossi"],
+   "ab": ["{a} was assigned to {b}.", "{b} is producing {a}.", "Production for {a}: {b}."],
+   "ab_change": ["{a} got reassigned, {old} out and {b} in.", "{a} now belongs to {b} since {old} is overbooked."],
+   "bc": ["Creative director for {b}: {c}.", "{c} is creative director of {b}."],
+   "facts": [
+    {"title": "{c}", "line": "{c} wants drafts {v}.", "values": ["as printed PDFs", "in a shared Figma file", "read aloud on a call", "as a one-page outline"]},
+    {"title": "Holiday cover", "line": "While {c} is away, {v} covers.", "values": ["Jonas Pike", "Rhea Stone", "Milo Grant", "Tessa Boyd"]}],
+   "ask": [
+    ["In what format does the creative director of {a} want drafts?", [0]],
+    ["Who covers for the creative director on {a} during holidays?", [1]],
+    ["I need to send drafts for {a}. What format does its creative director want, and who covers while they are away?", [0, 1]]],
+   "chatter": ["Casting for {a} starts soon.", "{a} drafts looked good in the review."]}},
+
+ {"name": "engineering-platform", "unknown": ["pricing-oracle", "badge-scanner"], "split": "heldout",
+  "log": "infra changelog",
+  "two": {
+   "a": ["checkout-web", "ads-ranker", "loyalty-jobs", "catalog-sync", "fraud-scorer", "partner-portal", "mobile-bff", "cart-cache", "returns-desk", "labels-printer", "survey-app", "voucher-api", "warehouse-ui", "chat-bridge", "docs-site", "email-render", "feed-importer", "kiosk-agent", "lead-router"],
+   "b": ["cluster Aspen", "cluster Birch", "cluster Sequoia", "cluster Rowan", "cluster Maple"],
+   "link": ["{a} is deployed on {b}.", "{b} hosts {a}.", "Home of {a}: {b}."],
+   "change": ["{a} got moved off {old} onto {b}.", "Relocated {a}: was {old}, is {b}.", "{b} hosts {a} now, {old} no longer does."],
+   "end": "{a} was taken off {old} and is not deployed anywhere.",
+   "none": "{a} is waiting for a cluster assignment.",
+   "facts": [
+    {"title": "{b}", "line": "Egress from {b} goes through {v}.", "values": ["192.0.2.9", "198.51.100.20", "203.0.113.7", "192.0.2.5", "198.51.100.2"]},
+    {"title": "{b}", "line": "{b} drains nodes for maintenance {v}.", "values": ["on Wednesdays at 21:00 UTC", "on Sundays at 05:00 UTC", "on the last Friday of the month", "on Mondays at 23:30 UTC", "on Saturdays at 01:00 UTC"],
+     "updated": "{b} drains nodes for maintenance {v}, changed from {old}.", "before": "on Tuesdays at noon UTC"},
+    {"title": "Capacity guardrails", "line": "{b} => {v}", "values": ["max 40 replicas per app", "max 12 replicas per app", "ask before adding GPU pods", "no batch jobs in business hours", "max 25 replicas per app"]}],
+   "ask": [
+    ["List the egress address, maintenance time and capacity guardrails that affect {a}.", [0, 1, 2]],
+    ["When could node maintenance interrupt {a}?", [1]],
+    ["Which egress IP should a partner allowlist for {a}?", [0]],
+    ["Which capacity guardrail limits {a}?", [2]],
+    ["What egress address does {a} use, and when are its nodes drained for maintenance?", [0, 1]]],
+   "chatter": ["{a} alert threshold was tuned.", "Capacity for {a} came up in planning.", "{a} got a new dashboard."]},
+  "three": {
+   "a": ["runbook Alder", "runbook Basalt", "runbook Cedar", "runbook Delta", "runbook Elm", "runbook Fjord", "runbook Gneiss", "runbook Hazel", "runbook Indigo", "runbook Jasper", "runbook Krill", "runbook Larch"],
+   "b": ["the Storage guild", "the Network guild", "the Identity guild", "the Payments guild"],
+   "c": ["Hana Sato", "Igor Petrov", "Lena Fischer", "Ravi Menon"],
+   "ab": ["{a} is kept up to date by {b}.", "{b} wrote and maintains {a}.", "Maintainer of {a}: {b}."],
+   "ab_change": ["{a} changed hands: {old} passed it to {b}.", "{b} is the new maintainer of {a}, replacing {old}."],
+   "bc": ["{c} chairs {b}.", "Chair of {b}: {c}."],
+   "facts": [
+    {"title": "{c}", "line": "{c} reviews changes {v}.", "values": ["in the Monday triage", "only with a linked incident", "within one working day", "once staging has soaked overnight"]},
+    {"title": "Escalation numbers", "line": "{c}: extension {v}", "values": ["4417", "4420", "4433", "4458"]}],
+   "ask": [
+    ["When does the chair behind {a} review changes?", [0]],
+    ["What extension do I dial to reach the chair of the guild maintaining {a}?", [1]],
+    ["I want to edit {a}. When does the guild chair review changes and what is their extension?", [0, 1]]],
+   "chatter": ["{a} has a broken screenshot.", "Please print {a} for the drill."]}}
+]

@@ -5,12 +5,14 @@ scan is bounded by time and bytes, reads newest files first, and returns file:li
 
 import math
 import os
+import sys
 import time
 from pathlib import Path
 
+from .limits import NOTICE, SAFETY_MS
+
 FOLDER = "_events"
 SUFFIXES = (".jsonl", ".log", ".md", ".txt")
-BUDGET_MS = 50.0
 MAX_BYTES = 8 << 20
 MAX_LINE = 4096
 MAX_FILES = 2000
@@ -40,7 +42,7 @@ def _files(root, deadline):
     return [path for _, path in sorted(found, reverse=True)]
 
 
-def search(store, query, *, limit=3, budget_ms=BUDGET_MS, max_bytes=MAX_BYTES):
+def search(store, query, *, limit=3, budget_ms=SAFETY_MS, max_bytes=MAX_BYTES):
     """Up to limit {"ref", "quote"} hits whose line holds most of the query's terms, best first."""
     from .redact import scrub
     from .verifier import terms
@@ -71,6 +73,8 @@ def search(store, query, *, limit=3, budget_ms=BUDGET_MS, max_bytes=MAX_BYTES):
             continue
         if read > max_bytes or time.perf_counter() > deadline:
             break
+    if time.perf_counter() > deadline:
+        print(NOTICE, file=sys.stderr)
     hits.sort(reverse=True)
     return [{"ref": f"{path.relative_to(root.parent)}:{number}",
              "quote": scrub(" ".join(raw.decode("utf-8", "replace").split()))[:QUOTE_CHARS]}

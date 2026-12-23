@@ -19,7 +19,8 @@ import shutil
 import stat
 import sys
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
+from itertools import chain
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -217,7 +218,8 @@ def _resolve_vault_targets(paths=(), store=None, scope="private"):
     for p in paths or ():
         resolved = Path(p).expanduser().resolve()
         if not resolved.is_dir():
-            raise ValueError(f"vault folder does not exist: {p}")
+            raise ValueError(f"vault folder does not exist: {p}" if not resolved.exists()
+                             else f"{p} is a file; pass the vault folder that holds your notes")
         _add(resolved, None)
     if store is not None:
         store_path = Path(store).expanduser().resolve()
@@ -380,11 +382,7 @@ def conflict_scan(directives):
     views = [{k: item[k] for k in ("kind", "key", "cite", "quote")} for item in directives]
     conflicts = []
     for i, a in enumerate(directives):
-        near = {}
-        for word in a["topic"]:
-            posts = by_word[word]
-            for j in posts[bisect.bisect_right(posts, i):]:
-                near[j] = near.get(j, 0) + 1
+        near = Counter(chain.from_iterable(by_word[word][bisect.bisect_right(by_word[word], i):] for word in a["topic"]))
         close = {j for j, shared in near.items() if shared > 1}
         close.update(j for j in by_key[a["key"]] if j > i)
         for j in sorted(close):

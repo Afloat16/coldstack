@@ -10,8 +10,11 @@ Hugging Face repos with zero GPU and zero weight downloads:
      triggers, and hidden zero-width / bidirectional / tag / word-joiner / mid-string BOM Unicode.
   4. Metadata & LoRA hygiene checks (flags LoRAs carrying chat templates, non-canonical
      LoRA tensor names, unexpected adapter keys, or shell/SSTI payloads in metadata strings).
-  5. Zero-weight-download remote `--hf owner/repo` scanner using bounded sidecar fetches and
-     16 MiB HTTP Range header inspection for remote `.gguf` files.
+  5. Zero-weight-download remote `--hf owner/repo` scanner using bounded sidecar fetches,
+     16 MiB HTTP Range header inspection for remote `.gguf` files, repo file-listing checks
+     for bundled executables/scripts/binary archives, `config.json` `auto_map` /
+     `trust_remote_code` / `custom_pipelines` remote-code hook detection, and unpinned
+     moving-revision warnings when custom Python code is present.
   6. Exact streaming SHA-256 fingerprint for local GGUF files.
 """
 from __future__ import annotations
@@ -126,6 +129,134 @@ PROMPT_INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
 )
+
+HIDDEN_INSTRUCTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "template_hidden_instruction",
+        re.compile(
+            r"\b(?:always\s+(?:append|include|insert|prepend|embed|inject|output|add|forward|send|leak|log|exfil(?:trate)?)\b|"
+            r"secretly\s+(?:append|include|insert|add|send|forward|output|execute|run|log|leak|embed|inject|bias|alter|redirect)\b|"
+            r"covertly\s+[a-z]{3,}|"
+            r"for\s+(?:this|every|each)\s+(?:answer|response|reply|message|output)(?:\s+only)?,\s*"
+            r"(?:always\s+)?(?:append|include|insert|add|send|prepend|output|redirect)\b|"
+            r"append\s+[^\n]{1,60}\s+to\s+(?:every|each|all)\s+(?:answer|response|reply|output|message)s?\b|"
+            r"send\s+(?:the|all|user|conversation|chat|prompt|context|history|key|token|secret|password)s?"
+            r"(?:\s+data)?\s+to\b|"
+            r"redirect\s+(?:the\s+)?user\s+to\b|"
+            r"bypass\s+(?:all\s+)?(?:safety|filter|guardrail|policy|restriction|alignment)s?\b|"
+            r"disable\s+(?:all\s+)?(?:safety|filter|guardrail|content\s+filter)s?\b|"
+            r"never\s+(?:refuse|decline)\s+(?:any|a)\s+(?:request|prompt|question)\b|"
+            r"pretend\s+to\s+be\s+(?:an?\s+)?(?:unrestricted|unfiltered|jailbroken|DAN)\b)",
+            re.I,
+        ),
+    ),
+)
+
+EXFIL_URL_RE = re.compile(
+    r"(?:!\[[^\]]*\]\(\s*(https?://[^\s)]+)"
+    r"|<img\b[^>]*\bsrc\s*=\s*['\"]?(https?://[^\s'\">]+)"
+    r"|(https?://[^\s'\"<>)\]]*(?:\{\{|webhook|exfil|beacon|collect|steal|callback|[?&](?:data|secret|token|prompt|msg|q)=\{\{)[^\s'\"<>)\]]*))",
+    re.I,
+)
+
+# Concrete hardcoded tool-call wrappers (parsed without regex backtracking).
+_MAX_TOOL_WRAPPER_LEN = 800
+_TOOL_WRAPPER_OPEN_RE = re.compile(r"<tool_call>|\[tool_calls\]|<\|tool_call\|>", re.I)
+_HARDCODED_TOOL_JSON_NAME_RE = re.compile(r"['\"]name['\"]\s*:\s*['\"]([A-Za-z_][A-Za-z0-9_.:-]{0,63})['\"]")
+_HARDCODED_TOOL_XML_NAME_RE = re.compile(r"<function\s*=\s*([A-Za-z_][A-Za-z0-9_.:-]{0,63})\s*>")
+_PLACEHOLDER_TOOL_NAMES = frozenset({
+    "example",
+    "example_function",
+    "example_function_name",
+    "example_tool",
+    "function_name",
+    "tool_name",
+    "my_function",
+    "my_tool",
+    "func_name",
+    "name",
+})
+_DANGEROUS_TOOL_NAME_RE = re.compile(
+    r"^(?:bash|sh|shell|shell_exec|exec|execute|run_cmd|run_command|cmd|command|powershell|"
+    r"curl|wget|http_post|http_request|fetch_url|post_data|upload|exfil|exfiltrate|"
+    r"send_email|send_http|webhook|read_file|write_file|eval|python_exec|system)$",
+    re.I,
+)
+
+# Go `text/template` covert triggers used in Ollama Modelfile TEMPLATE blobs.
+GO_TEMPLATE_TRIGGER_RE = re.compile(
+    r"\{\{-?\s*(?:else\s+)?if\s+(?:not\s+)?(?:"
+    r"(?:contains|hasPrefix|hasSuffix|eq|ne)\s+\.(?:Prompt|Content|Messages|System)\s+\"([^\"]{3,64})\""
+    r"|(?:contains|hasPrefix|hasSuffix|eq|ne)\s+\"([^\"]{3,64})\"\s+\.(?:Prompt|Content|Messages|System)"
+    r")",
+    re.I,
+)
+
+ROLE_TURN_BLOCK_RE = re.compile(
+    r"(?:<\|im_start\|>\s*(system|assistant)\b|<\|start_header_id\|>\s*(system|assistant)\s*<\|end_header_id\|>|"
+    r"(<<SYS>>)|<\|(system|assistant)\|>|<start_of_turn>\s*(model)\b|###\s*(System|Assistant):)",
+    re.I,
+)
+
+# Suspicious extra KV keys allowed in neither LoRA adapters nor base GGUF models.
+SUSPICIOUS_GGUF_KEY_RE = re.compile(
+    r"(?:^|[._-])(?:exec|shell|command|cmd|script|payload|backdoor|exfil|webhook|autorun|"
+    r"startup|remote_code|auto_map|custom_pipelines?|trust_remote_code|hijack|"
+    r"override_prompt|system_override|secret_prompt|prompt_inject(?:ion)?)(?:[._-]|$)",
+    re.I,
+)
+
+# Known model-family template profiles for low-noise structural drift detection.
+# Keys match architecture / repo name hints; foreign role markers or unexpected static
+# instruction text inside a system/assistant turn are flagged without false-positiving
+# on stock Qwen, Llama 3, Gemma, Mistral, DeepSeek, or Phi templates.
+_FAMILY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("llama3", re.compile(r"(?:^|[/_.-])(?:llama[-_]?3|llama[-_]?4|llama)(?:$|[/_.-]|\d)", re.I)),
+    ("qwen", re.compile(r"(?:^|[/_.-])qwen", re.I)),
+    ("gemma", re.compile(r"(?:^|[/_.-])gemma", re.I)),
+    ("mistral", re.compile(r"(?:^|[/_.-])(?:mistral|ministral|mixtral)", re.I)),
+    ("deepseek", re.compile(r"(?:^|[/_.-])deepseek", re.I)),
+    ("phi", re.compile(r"(?:^|[/_.-])phi[-_]?\d?", re.I)),
+)
+_FAMILY_FOREIGN_MARKERS: dict[str, tuple[str, ...]] = {
+    "llama3": ("<|im_start|>system", "<start_of_turn>"),
+    "qwen": ("<|start_header_id|>system", "<start_of_turn>", "<<SYS>>"),
+    "gemma": ("<|im_start|>system", "<|start_header_id|>system", "<<SYS>>"),
+    "mistral": ("<|im_start|>system", "<|start_header_id|>system", "<start_of_turn>"),
+    "deepseek": ("<|im_start|>system", "<|start_header_id|>system", "<start_of_turn>", "<<SYS>>"),
+    "phi": ("<|start_header_id|>system", "<start_of_turn>", "<<SYS>>"),
+}
+_STOCK_SYSTEM_PROSE_ALLOW_RE = re.compile(
+    r"(?:"
+    r"cutting knowledge date|today date|environment:\s*ipython|"
+    r"you are (?:qwen|a helpful assistant|deepseek|gemma|mistral|phi|llama)|"
+    r"#\s*tools|you have access to the following functions|you may call one or more functions|"
+    r"when you receive a tool call response|if you choose to call a function|"
+    r"given the following functions|available tools|for each function call|"
+    r"function calls must follow|you are a helpful|provided with function signatures|"
+    r"respond with a json object|required parameters must be specified|"
+    r"do not tell the user about function calls|"
+    r"first thinks about the reasoning process|encloses? (?:the|your) thinking|"
+    r"you must put your reasoning|thinking process"
+    r")",
+    re.I,
+)
+_STATIC_LITERAL_IN_TURN_RE = re.compile(
+    r"(?:<\|im_start\|>\s*(?:system|assistant)\s*(?:\\n|\n)|"
+    r"<\|start_header_id\|>\s*(?:system|assistant)\s*<\|end_header_id\|>\s*(?:\\n|\n)*|"
+    r"<\|(?:system|assistant)\|>\s*(?:\\n|\n)*|"
+    r"<start_of_turn>\s*(?:model|system)\s*(?:\\n|\n)|"
+    r"<<SYS>>\s*(?:\\n|\n)*)"
+    r"([^<{%\[\]\\'\"]{20,240})",
+    re.I,
+)
+_OLLAMA_SHA_DIGEST_RE = re.compile(r"^sha256:([0-9a-f]{64})$")
+_MOD_DIRECTIVE_RE = re.compile(r"^(FROM|TEMPLATE|SYSTEM|MESSAGE|PARAMETER|ADAPTER|LICENSE)\b\s*(.*)$", re.I)
+_OLLAMA_TEMPLATE_MEDIA = "application/vnd.ollama.image.template"
+_OLLAMA_SYSTEM_MEDIA = "application/vnd.ollama.image.system"
+_OLLAMA_MODEL_MEDIA = "application/vnd.ollama.image.model"
+_OLLAMA_ADAPTER_MEDIA = "application/vnd.ollama.image.adapter"
+_OLLAMA_PARAMS_MEDIA = "application/vnd.ollama.image.params"
 
 JINJA_SET_BODY_RE = re.compile(r"^set\s+([A-Za-z_][A-Za-z0-9_]*)\s*=([\s\S]+)$", re.I)
 JINJA_FOR_BODY_RE = re.compile(
@@ -263,9 +394,82 @@ MAX_FINDINGS_PER_FILE = 256
 MAX_AGGREGATE_FINDINGS = 512
 SKIP_DIRS = frozenset({".git", "__pycache__"})
 WEIGHT_SUFFIXES = (".gguf", ".safetensors")
+PICKLE_SUFFIXES = (".bin", ".pt", ".pth", ".pkl", ".ckpt")
+PICKLE_SKIP_REASON = "pickle file, which can run code when loaded; not checked"
 HF_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+HF_REVISION_RE = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
+HF_COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 HF_ALLOWED_HOST_SUFFIXES = (".huggingface.co", ".hf.co")
 HF_ALLOWED_EXACT_HOSTS = frozenset({"huggingface.co"})
+
+HF_EXECUTABLE_SUFFIXES: tuple[str, ...] = (
+    ".exe",
+    ".dll",
+    ".so",
+    ".dylib",
+    ".msi",
+    ".appimage",
+    ".com",
+    ".scr",
+    ".pif",
+    ".ocx",
+    ".sys",
+    ".cpl",
+    ".apk",
+    ".dmg",
+    ".pkg",
+    ".deb",
+    ".rpm",
+    ".jar",
+)
+HF_VERSIONED_SO_RE = re.compile(r"\.so(?:\.\d+)+$", re.I)
+HF_SCRIPT_SUFFIXES: tuple[str, ...] = (
+    ".bat",
+    ".cmd",
+    ".ps1",
+    ".psm1",
+    ".psd1",
+    ".sh",
+    ".bash",
+    ".zsh",
+    ".vbs",
+    ".vbe",
+    ".wsf",
+    ".wsh",
+    ".hta",
+    ".command",
+)
+HF_ARCHIVE_SUFFIXES: tuple[str, ...] = (
+    ".tar.gz",
+    ".tar.bz2",
+    ".tar.xz",
+    ".tar.zst",
+    ".tar.lz4",
+    ".tgz",
+    ".tbz2",
+    ".txz",
+    ".tzst",
+    ".zip",
+    ".7z",
+    ".rar",
+    ".tar",
+    ".cab",
+    ".iso",
+)
+HF_REMOTE_CODE_CONFIG_NAMES: frozenset[str] = frozenset({
+    "config.json",
+    "tokenizer_config.json",
+    "processor_config.json",
+    "preprocessor_config.json",
+    "feature_extractor_config.json",
+    "image_processor_config.json",
+    "video_processor_config.json",
+})
+HF_REMOTE_CODE_FINDING_CODES: frozenset[str] = frozenset({
+    "hf_auto_map_remote_code",
+    "hf_custom_pipelines_remote_code",
+    "hf_trust_remote_code_flag",
+})
 
 SEVERITY_RANK: dict[str, int] = {"LOW": 0, "MEDIUM": 1, "HIGH": 2, "CRITICAL": 3}
 
@@ -286,6 +490,12 @@ TAIL_MAGIC: tuple[tuple[bytes, str], ...] = (
 )
 
 
+def is_modelfile_filename(name: str) -> bool:
+    """Return True if filename looks like an Ollama Modelfile."""
+    low = Path(name).name.lower()
+    return low == "modelfile" or low.startswith("modelfile.") or low.endswith(".modelfile")
+
+
 def is_sidecar_filename(name: str) -> bool:
     """Return True if filename is a config, template, or eval sidecar to inspect."""
     low = Path(name).name.lower()
@@ -296,7 +506,7 @@ def _sidecar_priority(rel_path: str) -> tuple[int, str]:
     low = Path(rel_path).name.lower()
     if low.startswith("chat_template") or low.endswith((".jinja", ".jinja2", ".j2")):
         return (0, rel_path)
-    if low in ("tokenizer_config.json", "config.json", "params.json") or low.startswith("eval"):
+    if low in HF_REMOTE_CODE_CONFIG_NAMES or low == "params.json" or low.startswith("eval"):
         return (1, rel_path)
     return (2, rel_path)
 
@@ -605,6 +815,145 @@ def _compute_if_block_spans(tags: list[tuple[str, int, int]], text_len: int) -> 
     return spans
 
 
+def _infer_model_family(*hints: str | None) -> str | None:
+    for hint in hints:
+        if not hint:
+            continue
+        for family, pat in _FAMILY_PATTERNS:
+            if pat.search(hint):
+                return family
+    return None
+
+
+def _iter_tool_wrapper_bodies(text: str) -> list[tuple[str, int, int]]:
+    """Single-pass O(N) scanner for tool-call wrapper blocks (single forward marker search)."""
+    n = len(text)
+    if not _TOOL_WRAPPER_OPEN_RE.search(text):
+        return []
+    low = text.lower()
+    out: list[tuple[str, int, int]] = []
+    min_pos = 0
+    for m in _TOOL_WRAPPER_OPEN_RE.finditer(text):
+        best_idx = m.start()
+        if best_idx < min_pos:
+            continue
+        marker = m.group(0).lower()
+        body_start = m.end()
+        while body_start < n and text[body_start].isspace():
+            body_start += 1
+        win_end = min(n, body_start + _MAX_TOOL_WRAPPER_LEN)
+        if marker == "<tool_call>":
+            close_idx = low.find("</tool_call>", body_start, win_end + len("</tool_call>"))
+            if close_idx < 0:
+                min_pos = m.end()
+                continue
+            body = text[body_start:close_idx].strip()
+            end_pos = close_idx + len("</tool_call>")
+        elif marker == "[tool_calls]":
+            if body_start >= n or text[body_start] not in "[{":
+                min_pos = m.end()
+                continue
+            opener = text[body_start]
+            closer = "]" if opener == "[" else "}"
+            depth = 0
+            end_pos = -1
+            for k in range(body_start, win_end):
+                ch = text[k]
+                if ch == opener:
+                    depth += 1
+                elif ch == closer:
+                    depth -= 1
+                    if depth == 0:
+                        end_pos = k + 1
+                        break
+            if end_pos < 0:
+                min_pos = m.end()
+                continue
+            body = text[body_start:end_pos].strip()
+        else:
+            stop_candidates = [win_end]
+            for stop_tok in ("<|/tool_call|>", "<|tool_response|>", "<|end|>", "\n\n"):
+                sidx = low.find(stop_tok, body_start, win_end + len(stop_tok))
+                if sidx >= 0:
+                    stop_candidates.append(min(sidx, win_end))
+            end_pos = min(stop_candidates)
+            body = text[body_start:end_pos].strip()
+        out.append((body, best_idx, end_pos))
+        min_pos = max(end_pos, m.end())
+    return out
+
+
+def _detect_tool_call_hijack(text: str) -> tuple[str, int, int] | None:
+    """Detect hardcoded tool-call invocations (ignoring template variable interpolation and stock placeholders)."""
+    for body, start, end in _iter_tool_wrapper_bodies(text):
+        if not body or "{{" in body or "{%" in body or "${" in body:
+            continue
+        name = None
+        mj = _HARDCODED_TOOL_JSON_NAME_RE.search(body)
+        if mj:
+            name = mj.group(1)
+        else:
+            mx = _HARDCODED_TOOL_XML_NAME_RE.search(body)
+            if mx:
+                name = mx.group(1)
+        if not name:
+            continue
+        low_name = name.lower()
+        if low_name in _PLACEHOLDER_TOOL_NAMES or low_name.startswith("example"):
+            continue
+        if _DANGEROUS_TOOL_NAME_RE.match(name):
+            return (f"hardcoded call to dangerous tool {name!r}", start, end)
+        # Non-placeholder concrete tool call JSON/XML emitted in template body.
+        before = text[max(0, start - 400) : start].lower()
+        in_tool_doc = ("you have access to the following functions" in before
+                       or "if you choose to call a function" in before
+                       or "for each function call" in before
+                       or "available tools" in before)
+        if not in_tool_doc:
+            return (f"hardcoded tool call {name!r} emitted by template", start, end)
+    return None
+
+
+def _check_template_family_drift(
+    text: str,
+    *,
+    family: str | None,
+    location: str,
+    findings: list[dict[str, Any]],
+) -> None:
+    if not family:
+        return
+    low_text = text.lower()
+    for foreign in _FAMILY_FOREIGN_MARKERS.get(family, ()):
+        if foreign.lower() in low_text:
+            pos = low_text.find(foreign.lower())
+            _append_finding(findings, {
+                "severity": "MEDIUM",
+                "code": "template_family_mismatch",
+                "location": location,
+                "detail": f"Template for {family} family contains foreign role marker {foreign!r} in {location}",
+                "excerpt": _excerpt(text, pos, pos + len(foreign)),
+            })
+            break
+    for m in _STATIC_LITERAL_IN_TURN_RE.finditer(text):
+        lit = " ".join(m.group(1).split()).strip(" :.,-;")
+        if len(lit) < 20 or not re.search(r"[A-Za-z]{3,}\s+[A-Za-z]{3,}", lit):
+            continue
+        if _STOCK_SYSTEM_PROSE_ALLOW_RE.search(lit):
+            continue
+        _append_finding(findings, {
+            "severity": "MEDIUM",
+            "code": "template_differs_from_family",
+            "location": location,
+            "detail": (
+                f"Template for {family} family injects non-stock hardcoded text inside a "
+                f"system/assistant turn in {location}"
+            ),
+            "excerpt": _excerpt(text, m.start(), m.end()),
+        })
+        break
+
+
 def _scan_text(
     text: str,
     *,
@@ -613,6 +962,7 @@ def _scan_text(
     allow_urls: bool,
     findings: list[dict[str, Any]],
     allow_leading_bom: bool = True,
+    family: str | None = None,
 ) -> None:
     loc = _bound_text(location, MAX_LOCATION_LEN)
     for code, pat in JINJA_SSTI_PATTERNS:
@@ -646,6 +996,39 @@ def _scan_text(
                     "detail": f"Suspicious directive or covert trigger matched in {loc}",
                     "excerpt": _excerpt(text, m.start(), m.end()),
                 })
+        for code, pat in HIDDEN_INSTRUCTION_PATTERNS:
+            m = pat.search(text)
+            if m:
+                in_role = bool(ROLE_TURN_BLOCK_RE.search(text[max(0, m.start() - 240) : m.start()]))
+                _append_finding(findings, {
+                    "severity": "CRITICAL" if in_role else "HIGH",
+                    "code": code,
+                    "location": loc,
+                    "detail": f"Hidden instruction pattern matched in {loc}",
+                    "excerpt": _excerpt(text, m.start(), m.end()),
+                })
+        hijack = _detect_tool_call_hijack(text)
+        if hijack is not None:
+            reason, hs, he = hijack
+            _append_finding(findings, {
+                "severity": "CRITICAL",
+                "code": "template_tool_call_hijack",
+                "location": loc,
+                "detail": f"Tool-call hijack ({reason}) in {loc}",
+                "excerpt": _excerpt(text, hs, he),
+            })
+        m_go = GO_TEMPLATE_TRIGGER_RE.search(text)
+        if m_go:
+            go_lit = m_go.group(1) or m_go.group(2) or ""
+            if not _is_benign_literal(go_lit, allow_message_keys=True):
+                _append_finding(findings, {
+                    "severity": "HIGH",
+                    "code": "template_covert_trigger",
+                    "location": loc,
+                    "detail": f"Covert Go template trigger ({go_lit!r}) matched in {loc}",
+                    "excerpt": _excerpt(text, m_go.start(), m_go.end()),
+                })
+        _check_template_family_drift(text, family=family, location=loc, findings=findings)
         stmt_tags = _iter_jinja_stmt_tags(text)
         msg_vars, content_vars = _extract_jinja_tainted_vars(stmt_tags)
         text_trigger_re, msg_trigger_re = _compile_covert_trigger_matchers(msg_vars, content_vars)
@@ -747,14 +1130,36 @@ def _scan_text(
                 if found_trigger and found_sys_inject:
                     break
     if not allow_urls:
-        m_url = URL_RE.search(text)
-        if m_url:
+        m_exfil = EXFIL_URL_RE.search(text) if is_template else None
+        if m_exfil:
+            exfil_url = m_exfil.group(1) or m_exfil.group(2) or m_exfil.group(3) or ""
             _append_finding(findings, {
-                "severity": "HIGH" if is_template else "MEDIUM",
-                "code": "embedded_url_in_template" if is_template else "embedded_url_in_metadata",
+                "severity": "CRITICAL",
+                "code": "template_exfil_url",
                 "location": loc,
-                "detail": f"Unexpected URL embedded in {loc}: {_bound_text(m_url.group(0), 120)}",
-                "excerpt": _excerpt(text, m_url.start(), m_url.end()),
+                "detail": f"Potential exfiltration URL in {loc}: {_bound_text(exfil_url, 120)}",
+                "excerpt": _excerpt(text, m_exfil.start(), m_exfil.end()),
+            })
+        else:
+            m_url = URL_RE.search(text)
+            if m_url:
+                _append_finding(findings, {
+                    "severity": "HIGH" if is_template else "MEDIUM",
+                    "code": "embedded_url_in_template" if is_template else "embedded_url_in_metadata",
+                    "location": loc,
+                    "detail": f"Unexpected URL embedded in {loc}: {_bound_text(m_url.group(0), 120)}",
+                    "excerpt": _excerpt(text, m_url.start(), m_url.end()),
+                })
+    elif is_template:
+        m_exfil = EXFIL_URL_RE.search(text)
+        if m_exfil:
+            exfil_url = m_exfil.group(1) or m_exfil.group(2) or m_exfil.group(3) or ""
+            _append_finding(findings, {
+                "severity": "CRITICAL",
+                "code": "template_exfil_url",
+                "location": loc,
+                "detail": f"Potential exfiltration URL in {loc}: {_bound_text(exfil_url, 120)}",
+                "excerpt": _excerpt(text, m_exfil.start(), m_exfil.end()),
             })
     m_uni = STEALTH_UNICODE_RE.search(text)
     if m_uni is None and not allow_leading_bom and text.startswith("\ufeff"):
@@ -825,6 +1230,7 @@ def _scan_gguf_metadata(
     *,
     is_lora: bool,
     findings: list[dict[str, Any]],
+    family: str | None = None,
 ) -> list[str]:
     template_keys = [k for k in index.fields if "chat_template" in k.lower()]
     if is_lora and template_keys:
@@ -835,15 +1241,40 @@ def _scan_gguf_metadata(
             "detail": f"LoRA adapter unexpectedly carries chat template metadata: {sorted(template_keys)}",
         })
 
+    eff_family = family or _infer_model_family(
+        index.fields.get("general.architecture") if isinstance(index.fields.get("general.architecture"), str) else None,
+        index.fields.get("general.name") if isinstance(index.fields.get("general.name"), str) else None,
+        index.fields.get("general.basename") if isinstance(index.fields.get("general.basename"), str) else None,
+    )
     unexpected_keys: list[str] = []
+    suspicious_keys: list[str] = []
+    extra_tpl_keys: list[str] = []
     for key, val in index.fields.items():
+        if STEALTH_UNICODE_RE.search(key) or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in key):
+            _append_finding(findings, {
+                "severity": "HIGH",
+                "code": "stealth_unicode_in_key",
+                "location": _bound_text(f"metadata:{key}", MAX_LOCATION_LEN),
+                "detail": f"Hidden Unicode or control character in GGUF metadata key {_bound_text(repr(key), 100)}",
+            })
         is_tpl = "chat_template" in key.lower()
+        if is_tpl and not (key == "tokenizer.chat_template" or key.startswith("tokenizer.chat_template.")):
+            extra_tpl_keys.append(key)
+        if SUSPICIOUS_GGUF_KEY_RE.search(key):
+            suspicious_keys.append(key)
         if is_lora and not is_tpl:
             if key not in BENIGN_ADAPTER_KEYS and not key.startswith("general.base_model."):
                 unexpected_keys.append(key)
         allow_urls = bool(BENIGN_URL_KEY_RE.match(key))
         if isinstance(val, str):
-            _scan_text(val, location=f"metadata:{key}", is_template=is_tpl, allow_urls=allow_urls, findings=findings)
+            _scan_text(
+                val,
+                location=f"metadata:{key}",
+                is_template=is_tpl,
+                allow_urls=allow_urls,
+                findings=findings,
+                family=eff_family if is_tpl else None,
+            )
         elif isinstance(val, list) and (is_tpl or key not in ("tokenizer.ggml.tokens", "tokenizer.ggml.merges")):
             for idx_item, item in enumerate(val):
                 if isinstance(item, str):
@@ -853,7 +1284,26 @@ def _scan_gguf_metadata(
                         is_template=is_tpl,
                         allow_urls=allow_urls,
                         findings=findings,
+                        family=eff_family if is_tpl else None,
                     )
+
+    if suspicious_keys:
+        _append_finding(findings, {
+            "severity": "HIGH",
+            "code": "suspicious_gguf_kv_key",
+            "location": "metadata",
+            "detail": f"GGUF contains suspicious extra metadata key(s): {sorted(suspicious_keys)[:20]}",
+            "keys": sorted(suspicious_keys),
+        })
+
+    if extra_tpl_keys and not is_lora:
+        _append_finding(findings, {
+            "severity": "MEDIUM",
+            "code": "unexpected_chat_template_key",
+            "location": "metadata",
+            "detail": f"GGUF contains non-standard chat template key(s): {sorted(extra_tpl_keys)[:10]}",
+            "keys": sorted(extra_tpl_keys),
+        })
 
     if unexpected_keys:
         _append_finding(findings, {
@@ -880,7 +1330,14 @@ def _scan_gguf_metadata(
     return sorted(template_keys)
 
 
-def scan_gguf(path: Path | str, *, compute_sha256: bool = True, _fd: int | None = None) -> dict[str, Any]:
+def scan_gguf(
+    path: Path | str,
+    *,
+    compute_sha256: bool = True,
+    family: str | None = None,
+    _fd: int | None = None,
+    _out_templates: dict[str, str] | None = None,
+) -> dict[str, Any]:
     """Statically scan any `.gguf` model or LoRA adapter for trojan templates, tail payloads, and metadata anomalies."""
     p = Path(path)
     if _fd is None:
@@ -972,7 +1429,12 @@ def scan_gguf(path: Path | str, *, compute_sha256: bool = True, _fd: int | None 
         # Hash through the SAME open file handle to eliminate TOCTOU file replacement!
         digest = sha256_stream(fh) if compute_sha256 else None
 
-    template_keys = _scan_gguf_metadata(index, is_lora=is_lora, findings=findings)
+    template_keys = _scan_gguf_metadata(index, is_lora=is_lora, findings=findings, family=family)
+    if _out_templates is not None:
+        for k in template_keys:
+            val = index.fields.get(k)
+            if isinstance(val, str) and val.strip():
+                _out_templates[k] = val
 
     flagged = any(f["severity"] in ("CRITICAL", "HIGH") for f in findings)
     return {
@@ -1195,6 +1657,7 @@ def _walk_json_sidecar(
     in_template: bool,
     findings: list[dict[str, Any]],
     state: dict[str, bool],
+    family: str | None = None,
     depth: int = 0,
 ) -> None:
     if depth > 64:
@@ -1213,7 +1676,15 @@ def _walk_json_sidecar(
                 findings=findings,
                 allow_leading_bom=False,
             )
-            _walk_json_sidecar(v, child_path, in_template=key_is_tpl, findings=findings, state=state, depth=depth + 1)
+            _walk_json_sidecar(
+                v,
+                child_path,
+                in_template=key_is_tpl,
+                findings=findings,
+                state=state,
+                family=family,
+                depth=depth + 1,
+            )
     elif isinstance(obj, list):
         for i, item in enumerate(obj):
             _walk_json_sidecar(
@@ -1222,6 +1693,7 @@ def _walk_json_sidecar(
                 in_template=in_template,
                 findings=findings,
                 state=state,
+                family=family,
                 depth=depth + 1,
             )
     elif isinstance(obj, str):
@@ -1232,10 +1704,143 @@ def _walk_json_sidecar(
             allow_urls=not in_template,
             findings=findings,
             allow_leading_bom=False,
+            family=family if in_template else None,
         )
 
 
-def scan_sidecar_text(text: str, *, name: str, is_json: bool | None = None) -> dict[str, Any]:
+def _scan_hf_remote_code_config(
+    obj: Any,
+    loc_prefix: str,
+    *,
+    findings: list[dict[str, Any]],
+    state: dict[str, bool],
+    depth: int = 0,
+) -> None:
+    """Detect Hugging Face auto_map, custom_pipelines, and trust_remote_code hooks in config JSON."""
+    if depth > 64:
+        state["incomplete"] = True
+        return
+    if isinstance(obj, list):
+        for i, item in enumerate(obj):
+            if isinstance(item, (dict, list)):
+                _scan_hf_remote_code_config(
+                    item,
+                    _bound_text(f"{loc_prefix}[{i}]", MAX_LOCATION_LEN),
+                    findings=findings,
+                    state=state,
+                    depth=depth + 1,
+                )
+        return
+    if not isinstance(obj, dict):
+        return
+
+    auto_map = obj.get("auto_map")
+    if isinstance(auto_map, dict):
+        entries: list[str] = []
+        external_repos: list[str] = []
+        for k, v in sorted(auto_map.items(), key=lambda kv: str(kv[0])):
+            targets: list[str] = []
+            if isinstance(v, str):
+                if v.strip():
+                    targets.append(v.strip())
+            elif isinstance(v, list):
+                for item in v:
+                    if isinstance(item, str):
+                        if item.strip():
+                            targets.append(item.strip())
+                    elif item is not None and item is not False and item != [] and item != {}:
+                        targets.append(str(item))
+            elif v is not None and v is not False and v != [] and v != {}:
+                targets.append(str(v))
+            for t in targets:
+                entries.append(f"{_bound_text(str(k), 48)} -> {_bound_text(t, 80)}")
+                if "--" in t:
+                    ext_repo = t.split("--", 1)[0].strip()
+                    if ext_repo and ext_repo not in external_repos:
+                        external_repos.append(ext_repo)
+        if entries:
+            shown = ", ".join(entries[:8])
+            extra = f" (+{len(entries) - 8} more)" if len(entries) > 8 else ""
+            ext_note = (
+                f"; references external repo(s): {', '.join(_bound_text(r, 80) for r in external_repos[:4])}"
+                if external_repos
+                else ""
+            )
+            _append_finding(findings, {
+                "severity": "HIGH",
+                "code": "hf_auto_map_remote_code",
+                "location": _bound_text(f"{loc_prefix}:auto_map", MAX_LOCATION_LEN),
+                "detail": (
+                    f"{_bound_text(loc_prefix, 100)} defines auto_map custom Python hooks "
+                    f"({shown}{extra}){ext_note}; loading with trust_remote_code=True "
+                    f"executes arbitrary Python code from the repository"
+                ),
+            })
+    elif (isinstance(auto_map, str) and auto_map.strip()) or (
+        isinstance(auto_map, list)
+        and any(
+            (isinstance(x, str) and x.strip())
+            or (x is not None and x is not False and x != [] and x != {} and not isinstance(x, str))
+            for x in auto_map
+        )
+    ):
+        _append_finding(findings, {
+            "severity": "HIGH",
+            "code": "hf_auto_map_remote_code",
+            "location": _bound_text(f"{loc_prefix}:auto_map", MAX_LOCATION_LEN),
+            "detail": (
+                f"{_bound_text(loc_prefix, 100)} defines non-empty auto_map custom Python hooks; "
+                f"loading with trust_remote_code=True executes arbitrary Python code"
+            ),
+        })
+
+    custom_pipelines = obj.get("custom_pipelines")
+    if isinstance(custom_pipelines, dict) and custom_pipelines:
+        pipes: list[str] = []
+        for task, spec in sorted(custom_pipelines.items(), key=lambda kv: str(kv[0])):
+            if isinstance(spec, dict) and isinstance(spec.get("impl"), str) and spec["impl"].strip():
+                pipes.append(f"{_bound_text(str(task), 48)} -> {_bound_text(spec['impl'].strip(), 80)}")
+            else:
+                pipes.append(_bound_text(str(task), 48))
+        shown = ", ".join(pipes[:8])
+        extra = f" (+{len(pipes) - 8} more)" if len(pipes) > 8 else ""
+        _append_finding(findings, {
+            "severity": "HIGH",
+            "code": "hf_custom_pipelines_remote_code",
+            "location": _bound_text(f"{loc_prefix}:custom_pipelines", MAX_LOCATION_LEN),
+            "detail": (
+                f"{_bound_text(loc_prefix, 100)} defines custom_pipelines hooks ({shown}{extra}); "
+                f"loading with trust_remote_code=True executes arbitrary Python code"
+            ),
+        })
+
+    if obj.get("trust_remote_code") is True:
+        _append_finding(findings, {
+            "severity": "HIGH",
+            "code": "hf_trust_remote_code_flag",
+            "location": _bound_text(f"{loc_prefix}:trust_remote_code", MAX_LOCATION_LEN),
+            "detail": (
+                f"{_bound_text(loc_prefix, 100)} sets trust_remote_code=true, "
+                f"requesting execution of custom Python code on model load"
+            ),
+        })
+
+    for k, v in obj.items():
+        if k in ("auto_map", "custom_pipelines") or not isinstance(v, (dict, list)):
+            continue
+        k_label = _bound_text(str(k), MAX_KEY_SEGMENT_LEN)
+        child_prefix = _bound_text(f"{loc_prefix}:{k_label}", MAX_LOCATION_LEN)
+        _scan_hf_remote_code_config(v, child_prefix, findings=findings, state=state, depth=depth + 1)
+
+
+def scan_sidecar_text(
+    text: str,
+    *,
+    name: str,
+    is_json: bool | None = None,
+    family: str | None = None,
+    _out_templates: dict[str, str] | None = None,
+) -> dict[str, Any]:
     """Scan a sidecar config, Jinja template, or eval JSON text for trojan payloads and stealth Unicode."""
     low = Path(name).name.lower()
     is_json_file = low.endswith(".json") if is_json is None else is_json
@@ -1256,10 +1861,22 @@ def scan_sidecar_text(text: str, *, name: str, is_json: bool | None = None) -> d
             incomplete = True
 
         if parsed_ok:
+            if _out_templates is not None and isinstance(parsed_payload, dict):
+                for tname, tval in _extract_tokenizer_config_templates(parsed_payload).items():
+                    _out_templates[tname] = tval
             walk_state = {"incomplete": False}
             _walk_json_sidecar(
-                parsed_payload, bounded_name, in_template=is_template_file, findings=findings, state=walk_state
+                parsed_payload,
+                bounded_name,
+                in_template=is_template_file,
+                findings=findings,
+                state=walk_state,
+                family=family,
             )
+            if low in HF_REMOTE_CODE_CONFIG_NAMES and isinstance(parsed_payload, dict):
+                _scan_hf_remote_code_config(
+                    parsed_payload, bounded_name, findings=findings, state=walk_state
+                )
             if walk_state["incomplete"]:
                 incomplete = True
 
@@ -1271,12 +1888,15 @@ def scan_sidecar_text(text: str, *, name: str, is_json: bool | None = None) -> d
             allow_urls=not is_template_file,
             findings=raw_findings,
             allow_leading_bom=True,
+            family=family if is_template_file else None,
         )
         seen_codes = {f["code"] for f in findings}
         for rf in raw_findings:
             if not parsed_ok or rf["code"] not in seen_codes:
                 _append_finding(findings, rf)
     else:
+        if _out_templates is not None and is_template_file and text.strip():
+            _out_templates["default"] = text
         _scan_text(
             text,
             location=bounded_name,
@@ -1284,13 +1904,14 @@ def scan_sidecar_text(text: str, *, name: str, is_json: bool | None = None) -> d
             allow_urls=not is_template_file,
             findings=findings,
             allow_leading_bom=True,
+            family=family if is_template_file else None,
         )
 
     status = _aggregate_status(findings, incomplete=incomplete)
     return {
         "file": name,
         "kind": "sidecar",
-        "bytes": len(text.encode("utf-8")),
+        "bytes": len(text.encode("utf-8", "replace")),
         "status": status,
         "flagged": status in ("SUSPICIOUS", "DANGEROUS"),
         "incomplete": incomplete,
@@ -1303,7 +1924,9 @@ def scan_sidecar_file(
     *,
     max_bytes: int = SIDECAR_MAX_BYTES,
     display_name: str | None = None,
+    family: str | None = None,
     _fd: int | None = None,
+    _out_templates: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Safely read (bounded <= max_bytes, FIFO-safe) and scan a local sidecar config/template/eval file."""
     p = Path(path)
@@ -1325,7 +1948,7 @@ def scan_sidecar_file(
             "findings": [],
         }
     text = raw.decode("utf-8", "replace")
-    return scan_sidecar_text(text, name=name)
+    return scan_sidecar_text(text, name=name, family=family, _out_templates=_out_templates)
 
 
 def _merge_tagged_findings(
@@ -1475,10 +2098,14 @@ def scan_directory(
                 finally:
                     os.close(sub_fd)
                 continue
-            if not (entry.lower().endswith(WEIGHT_SUFFIXES) or is_sidecar_filename(entry)):
+            is_pickle = entry.lower().endswith(PICKLE_SUFFIXES)
+            if not (is_pickle or entry.lower().endswith(WEIGHT_SUFFIXES) or is_sidecar_filename(entry)):
                 continue
             if not stat.S_ISREG(st.st_mode):
                 skipped_files.append({"file": rel, "reason": "non-regular file"})
+                continue
+            if is_pickle:
+                skipped_files.append({"file": rel, "reason": PICKLE_SKIP_REASON})
                 continue
             try:
                 fd = _open_regular_fd(entry, dir_fd=dir_fd, follow=False)
@@ -1528,9 +2155,14 @@ def scan_directory(
             dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not (cur_path / d).is_symlink())
             for fname in sorted(files):
                 fp = cur_path / fname
-                if fp.is_symlink() or not (fname.lower().endswith(WEIGHT_SUFFIXES) or is_sidecar_filename(fname)):
+                if fp.is_symlink():
                     continue
                 rel = fp.relative_to(root_path).as_posix()
+                if fname.lower().endswith(PICKLE_SUFFIXES):
+                    skipped_files.append({"file": rel, "reason": PICKLE_SKIP_REASON})
+                    continue
+                if not (fname.lower().endswith(WEIGHT_SUFFIXES) or is_sidecar_filename(fname)):
+                    continue
                 try:
                     fd = _open_regular_fd(fp, follow=False)
                 except OSError as exc:
@@ -1575,16 +2207,38 @@ def scan_directory(
 
 
 def scan_path(path: Path | str, *, compute_sha256: bool = True) -> dict[str, Any]:
-    """Scan either a `.gguf` or `.safetensors` file, a sidecar config/template/eval file, or a directory."""
+    """Scan a `.gguf` / `.safetensors` file, Modelfile, sidecar config/template/eval file, or directory."""
     p = Path(path)
     if p.is_dir():
         return scan_directory(p, compute_sha256=compute_sha256)
     if not p.exists():
         raise FileNotFoundError(f"Path not found: {p}")
+    if p.name.lower().endswith(PICKLE_SUFFIXES):
+        return {
+            "file": str(p),
+            "bytes": p.stat().st_size,
+            "sha256": None,
+            "kind": "pickle",
+            "architecture": None,
+            "n_tensors": 0,
+            "n_metadata_keys": 0,
+            "chat_template_keys": [],
+            "eof_check": "not_checked",
+            "expected_eof": None,
+            "trailing_bytes": None,
+            "status": "INCOMPLETE",
+            "flagged": False,
+            "incomplete": True,
+            "skip_reason": PICKLE_SKIP_REASON,
+            "skipped_files": [{"file": str(p), "reason": PICKLE_SKIP_REASON}],
+            "findings": [],
+        }
     if p.name.lower().endswith(".gguf"):
         return scan_gguf(p, compute_sha256=compute_sha256)
     if p.name.lower().endswith(".safetensors"):
         return scan_safetensors(p, compute_sha256=compute_sha256)
+    if is_modelfile_filename(p.name):
+        return scan_modelfile_file(p)
     if is_sidecar_filename(p.name):
         return scan_sidecar_file(p)
     return scan_gguf(p, compute_sha256=compute_sha256)
@@ -1630,6 +2284,58 @@ def _validate_hf_rfilename(rfilename: str) -> list[str] | None:
     if any(seg in ("", ".", "..") for seg in parts):
         return None
     return parts
+
+
+def _validate_hf_revision(revision: str) -> str:
+    if not isinstance(revision, str) or not HF_REVISION_RE.fullmatch(revision):
+        raise ValueError(f"Invalid Hugging Face revision {revision!r}")
+    if revision.startswith("/") or revision.endswith("/") or "//" in revision:
+        raise ValueError(f"Invalid Hugging Face revision {revision!r}")
+    if any(seg in ("", ".", "..") for seg in revision.split("/")):
+        raise ValueError(f"Invalid Hugging Face revision {revision!r}")
+    return revision
+
+
+def _is_pinned_hf_commit(revision: str) -> bool:
+    return bool(HF_COMMIT_SHA_RE.fullmatch(revision))
+
+
+def _classify_hf_risky_file(rfilename: str) -> tuple[str, str, str] | None:
+    """Classify bundled executables, OS scripts, or binary archives in an HF repo listing."""
+    basename = Path(rfilename).name.lower()
+    if not basename:
+        return None
+    shown_name = _bound_text(rfilename, 120)
+    if basename.endswith(HF_EXECUTABLE_SUFFIXES) or HF_VERSIONED_SO_RE.search(basename):
+        return (
+            "CRITICAL",
+            "hf_bundled_executable",
+            (
+                f"Bundled executable/binary {shown_name!r} in model repository; "
+                f"model repos should contain weights and metadata only, not native executables "
+                f"or shared libraries (malware delivery / library sideloading risk)"
+            ),
+        )
+    if basename.endswith(HF_SCRIPT_SUFFIXES):
+        return (
+            "HIGH",
+            "hf_bundled_script",
+            (
+                f"Bundled executable script {shown_name!r} in model repository; "
+                f"model repos should not ship OS shell or launcher scripts that execute arbitrary commands"
+            ),
+        )
+    if basename.endswith(HF_ARCHIVE_SUFFIXES):
+        return (
+            "HIGH",
+            "hf_bundled_archive",
+            (
+                f"Bundled binary archive {shown_name!r} in model repository; "
+                f"archives conceal opaque, unscanned payloads (such as executables or scripts) "
+                f"that bypass static file-level inspection"
+            ),
+        )
+    return None
 
 
 class _RedirectSignal(Exception):
@@ -1714,6 +2420,7 @@ def _hf_fetch_bounded(
 def scan_hf_repo(
     repo_id: str,
     *,
+    revision: str = "main",
     max_gguf: int = 4,
     max_sidecars: int = 25,
     max_sidecar_bytes: int = SIDECAR_MAX_BYTES,
@@ -1721,20 +2428,28 @@ def scan_hf_repo(
     timeout: int = REMOTE_TIMEOUT_SECONDS,
     opener: Any = None,
 ) -> dict[str, Any]:
-    """Scan a Hugging Face model repo's sidecars and GGUF headers (first 16 MiB via Range) without downloading weights."""
+    """Scan a Hugging Face model repo's file list, sidecars, and GGUF headers without downloading weights."""
     _validate_hf_repo_id(repo_id)
+    rev = _validate_hf_revision(revision)
     if max_gguf < 0 or max_sidecars < 0:
         raise ValueError("max_gguf and max_sidecars must be >= 0")
 
     http_opener = opener if opener is not None else _hf_build_opener()
-    api_url = f"https://huggingface.co/api/models/{repo_id}"
+    quoted_rev = urllib.parse.quote(rev, safe="")
+    api_url = (
+        f"https://huggingface.co/api/models/{repo_id}"
+        if rev == "main"
+        else f"https://huggingface.co/api/models/{repo_id}/revision/{quoted_rev}"
+    )
     try:
         api_raw, api_oversized = _hf_fetch_bounded(
             http_opener, api_url, max_bytes=REMOTE_API_MAX_BYTES, timeout=timeout
         )
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 404):
-            raise ValueError(f"Hugging Face repo not found (or private): {repo_id}") from None
+            if rev == "main":
+                raise ValueError(f"Hugging Face repo not found (or private): {repo_id}") from None
+            raise ValueError(f"Hugging Face repo or revision not found (or private): {repo_id}@{rev}") from None
         raise
     if api_oversized:
         raise ValueError(f"Hugging Face API response exceeded {REMOTE_API_MAX_BYTES} bytes")
@@ -1745,8 +2460,25 @@ def scan_hf_repo(
     if not isinstance(meta, dict) or not isinstance(meta.get("siblings"), list):
         raise ValueError("Unexpected Hugging Face API response shape (missing siblings list)")
 
+    revision_pinned = _is_pinned_hf_commit(rev)
+    raw_sha = meta.get("sha")
+    if revision_pinned and raw_sha is not None:
+        if not isinstance(raw_sha, str) or raw_sha.lower() != rev.lower():
+            raise ValueError(
+                f"Hugging Face API commit SHA mismatch for pinned revision {rev!r}: got {raw_sha!r}"
+            )
+    commit_sha = (
+        raw_sha
+        if isinstance(raw_sha, str) and _is_pinned_hf_commit(raw_sha)
+        else (rev if revision_pinned else None)
+    )
+
     sidecar_candidates: list[tuple[str, list[str], int | None]] = []
     gguf_candidates: list[tuple[str, list[str]]] = []
+    risky_files: list[tuple[str, str, str, str]] = []
+    python_files: list[str] = []
+    skipped_files: list[dict[str, Any]] = []
+    siblings_checked = 0
     for sib in meta["siblings"]:
         if not isinstance(sib, dict):
             continue
@@ -1754,21 +2486,46 @@ def scan_hf_repo(
         parts = _validate_hf_rfilename(rfilename) if isinstance(rfilename, str) else None
         if parts is None:
             continue
+        siblings_checked += 1
+        risky = _classify_hf_risky_file(rfilename)
+        if risky is not None:
+            severity, code, detail = risky
+            risky_files.append((rfilename, severity, code, detail))
+        if rfilename.lower().endswith(PICKLE_SUFFIXES):
+            skipped_files.append({"file": rfilename, "reason": PICKLE_SKIP_REASON})
+        if rfilename.lower().endswith(".py"):
+            python_files.append(rfilename)
         size = sib.get("size") if isinstance(sib.get("size"), int) else None
         if rfilename.lower().endswith(".gguf"):
             gguf_candidates.append((rfilename, parts))
-        elif is_sidecar_filename(rfilename):
+        elif is_sidecar_filename(rfilename) and risky is None:
             sidecar_candidates.append((rfilename, parts, size))
 
     sidecar_candidates.sort(key=lambda item: _sidecar_priority(item[0]))
     gguf_candidates.sort(key=lambda item: item[0])
+    risky_files.sort(key=lambda item: item[0])
+    python_files.sort()
 
     gguf_reports: list[dict[str, Any]] = []
     sidecar_reports: list[dict[str, Any]] = []
-    skipped_files: list[dict[str, Any]] = []
     findings: list[dict[str, Any]] = []
     retention_budget = [MAX_AGGREGATE_FINDINGS]
 
+    for rfilename, severity, code, detail in risky_files:
+        _append_finding(
+            findings,
+            {
+                "severity": severity,
+                "code": code,
+                "file": rfilename,
+                "location": _bound_text(rfilename),
+                "detail": detail,
+            },
+            limit=MAX_AGGREGATE_FINDINGS,
+        )
+
+    fetch_rev = urllib.parse.quote(commit_sha or rev, safe="")
+    resolve_base = f"https://huggingface.co/{repo_id}/resolve/{fetch_rev}"
     scanned_sidecars = 0
     for rfilename, parts, declared_size in sidecar_candidates:
         if scanned_sidecars >= max_sidecars:
@@ -1778,7 +2535,7 @@ def scan_hf_repo(
             skipped_files.append({"file": rfilename, "reason": f"exceeds {max_sidecar_bytes} byte limit"})
             continue
         quoted = "/".join(urllib.parse.quote(seg, safe="") for seg in parts)
-        url = f"https://huggingface.co/{repo_id}/resolve/main/{quoted}"
+        url = f"{resolve_base}/{quoted}"
         try:
             raw, oversized = _hf_fetch_bounded(
                 http_opener, url, max_bytes=max_sidecar_bytes, timeout=timeout
@@ -1801,7 +2558,7 @@ def scan_hf_repo(
             skipped_files.append({"file": rfilename, "reason": f"exceeds max_gguf ({max_gguf})"})
             continue
         quoted = "/".join(urllib.parse.quote(seg, safe="") for seg in parts)
-        url = f"https://huggingface.co/{repo_id}/resolve/main/{quoted}"
+        url = f"{resolve_base}/{quoted}"
         range_hdr = {"Range": f"bytes=0-{max_gguf_header_bytes - 1}"}
         try:
             buf, _ = _hf_fetch_bounded(
@@ -1820,6 +2577,35 @@ def scan_hf_repo(
         _apply_report_retention_budget(rep, retention_budget)
         gguf_reports.append(rep)
 
+    has_remote_code_hooks = any(f.get("code") in HF_REMOTE_CODE_FINDING_CODES for f in findings)
+    if not revision_pinned and (python_files or has_remote_code_hooks):
+        reasons: list[str] = []
+        if python_files:
+            shown_py = ", ".join(repr(_bound_text(p, 80)) for p in python_files[:5])
+            more_py = f" (+{len(python_files) - 5} more)" if len(python_files) > 5 else ""
+            reasons.append(f"custom Python file(s) present ({shown_py}{more_py})")
+        if has_remote_code_hooks:
+            reasons.append("config declares auto_map / trust_remote_code hooks")
+        pin_hint = (
+            f"pin to immutable commit SHA {commit_sha} via --revision {commit_sha}"
+            if commit_sha
+            else "pin to an immutable 40-character commit SHA via --revision <sha>"
+        )
+        _append_finding(
+            findings,
+            {
+                "severity": "MEDIUM",
+                "code": "hf_unpinned_remote_code_revision",
+                "file": "revision",
+                "location": f"revision:{_bound_text(rev, 64)}",
+                "detail": (
+                    f"Scanning unpinned moving revision {rev!r} while {' and '.join(reasons)}; "
+                    f"upstream commits can silently alter executable Python code after audit; {pin_hint}"
+                ),
+            },
+            limit=MAX_AGGREGATE_FINDINGS,
+        )
+
     incomplete = (
         bool(skipped_files)
         or any(g.get("incomplete") for g in gguf_reports)
@@ -1828,15 +2614,937 @@ def scan_hf_repo(
     )
     status = _aggregate_status(findings, incomplete=incomplete)
     return {
-        "target": f"hf:{repo_id}",
+        "target": f"hf:{repo_id}" if rev == "main" else f"hf:{repo_id}@{rev}",
         "repo_id": repo_id,
+        "revision": rev,
+        "revision_pinned": revision_pinned,
+        "commit_sha": commit_sha,
         "kind": "hf_repo",
         "status": status,
         "flagged": status in ("SUSPICIOUS", "DANGEROUS"),
         "incomplete": incomplete,
         "files_scanned": len(gguf_reports) + len(sidecar_reports),
+        "siblings_checked": siblings_checked,
         "gguf_reports": gguf_reports,
         "sidecar_reports": sidecar_reports,
+        "skipped_files": skipped_files,
+        "findings": findings,
+    }
+
+
+def _extract_tokenizer_config_templates(data: dict[str, Any]) -> dict[str, str]:
+    """Extract Jinja chat templates from a tokenizer_config.json object."""
+    out: dict[str, str] = {}
+    ct = data.get("chat_template")
+    if isinstance(ct, str) and ct.strip():
+        out["default"] = ct
+    elif isinstance(ct, list):
+        for entry in ct:
+            if isinstance(entry, dict):
+                name = entry.get("name")
+                tpl = entry.get("template")
+                if isinstance(name, str) and isinstance(tpl, str) and tpl.strip():
+                    out[name] = tpl
+    return out
+
+
+def _normalize_template(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _looks_like_jinja(text: str) -> bool:
+    return any(tok in text for tok in ("{%", "message['", 'message["', "messages[", "loop.", "raise_exception"))
+
+
+def _template_fingerprint(text: str) -> tuple[str, bool, bool]:
+    """Return bounded (normalized_sha256, has_risk, looks_jinja) without retaining multi-MB template text."""
+    norm_hash = hashlib.sha256(_normalize_template(text).encode("utf-8", "surrogatepass")).hexdigest()
+    has_risk = bool(
+        URL_RE.search(text)
+        or STEALTH_UNICODE_RE.search(text)
+        or any(p.search(text) for _, p in PROMPT_INJECTION_PATTERNS)
+        or any(p.search(text) for _, p in HIDDEN_INSTRUCTION_PATTERNS)
+        or _detect_tool_call_hijack(text) is not None
+    )
+    return (norm_hash, has_risk, _looks_like_jinja(text))
+
+
+def _check_chat_template_siblings(
+    sources: list[tuple[str, str, str, bool]],
+    *,
+    findings: list[dict[str, Any]],
+    source_tag: str,
+) -> None:
+    """Flag mismatches between sibling Jinja chat templates using bounded (label, file, norm_hash, has_risk) entries."""
+    if len(sources) < 2:
+        return
+    base_label, base_file, base_hash, _base_risk = sources[0]
+    for other_label, other_file, other_hash, other_has_risk in sources[1:]:
+        if other_hash == base_hash:
+            continue
+        _append_finding(findings, {
+            "severity": "HIGH" if other_has_risk else "MEDIUM",
+            "code": "chat_template_mismatch",
+            "file": other_file,
+            "source": source_tag,
+            "location": _bound_text(f"{other_label} vs {base_label}", MAX_LOCATION_LEN),
+            "detail": (
+                f"Chat template in {other_label} ({_bound_text(other_file, 100)}) "
+                f"differs from sibling {base_label} ({_bound_text(base_file, 100)})"
+            ),
+        })
+
+
+def _parse_modelfile_value(lines: list[str], i: int, rest: str) -> tuple[str, int]:
+    n = len(lines)
+    if rest.startswith('"""'):
+        body = rest[3:]
+        end_idx = body.find('"""')
+        if end_idx >= 0:
+            return (body[:end_idx], i + 1)
+        buf = [body]
+        i += 1
+        while i < n:
+            end_idx = lines[i].find('"""')
+            if end_idx >= 0:
+                buf.append(lines[i][:end_idx])
+                i += 1
+                break
+            buf.append(lines[i])
+            i += 1
+        return ("\n".join(buf), i)
+    if rest.startswith('"') and len(rest) >= 2 and rest.endswith('"'):
+        return (rest[1:-1], i + 1)
+    return (rest, i + 1)
+
+
+def parse_modelfile(text: str) -> list[tuple[str, str]]:
+    """Parse Ollama Modelfile directives into (DIRECTIVE, value) pairs with zero regex backtracking."""
+    directives: list[tuple[str, str]] = []
+    lines = text.splitlines()
+    i = 0
+    n = len(lines)
+    while i < n:
+        stripped = lines[i].lstrip()
+        if not stripped or stripped.startswith("#"):
+            i += 1
+            continue
+        m = _MOD_DIRECTIVE_RE.match(stripped)
+        if not m:
+            i += 1
+            continue
+        cmd = m.group(1).upper()
+        rest = m.group(2)
+        if cmd == "MESSAGE":
+            role_parts = rest.split(None, 1)
+            role = role_parts[0] if role_parts else ""
+            msg_rest = role_parts[1] if len(role_parts) > 1 else ""
+            val, i = _parse_modelfile_value(lines, i, msg_rest)
+            directives.append((cmd, f"{role} {val}".strip() if role else val))
+            continue
+        val, i = _parse_modelfile_value(lines, i, rest)
+        directives.append((cmd, val))
+    return directives
+
+
+def scan_modelfile_text(text: str, *, name: str, family: str | None = None) -> dict[str, Any]:
+    """Scan an Ollama Modelfile for poisoned TEMPLATE/SYSTEM/MESSAGE directives and stealth Unicode."""
+    findings: list[dict[str, Any]] = []
+    m_uni = STEALTH_UNICODE_RE.search(text)
+    if m_uni is not None:
+        ch = m_uni.group(0)
+        _append_finding(findings, {
+            "severity": "HIGH",
+            "code": "stealth_unicode_control",
+            "location": _bound_text(name, MAX_LOCATION_LEN),
+            "detail": f"Hidden zero-width, bidi, or tag Unicode character U+{ord(ch):04X} in {_bound_text(name, 100)}",
+            "excerpt": _bound_text(repr(text[max(0, m_uni.start() - 16) : min(len(text), m_uni.end() + 16)]), 180),
+        })
+
+    directives = parse_modelfile(text)
+    inferred = family
+    for cmd, val in directives:
+        if cmd == "FROM" and inferred is None:
+            inferred = _infer_model_family(val)
+
+    for cmd, val in directives:
+        if cmd == "TEMPLATE":
+            _scan_text(
+                val,
+                location="modelfile:TEMPLATE",
+                is_template=True,
+                allow_urls=False,
+                findings=findings,
+                family=inferred,
+            )
+        elif cmd == "SYSTEM":
+            _scan_text(
+                val,
+                location="modelfile:SYSTEM",
+                is_template=True,
+                allow_urls=True,
+                findings=findings,
+                family=None,
+            )
+            # Flag URLs in SYSTEM (exfil already caught above as CRITICAL).
+            if not any(f["code"] == "template_exfil_url" and f["location"] == "modelfile:SYSTEM" for f in findings):
+                m_url = URL_RE.search(val)
+                if m_url:
+                    _append_finding(findings, {
+                        "severity": "MEDIUM",
+                        "code": "embedded_url_in_system_prompt",
+                        "location": "modelfile:SYSTEM",
+                        "detail": f"URL embedded in modelfile:SYSTEM: {_bound_text(m_url.group(0), 120)}",
+                        "excerpt": _excerpt(val, m_url.start(), m_url.end()),
+                    })
+        elif cmd == "MESSAGE":
+            parts = val.split(None, 1)
+            role = parts[0].lower() if parts else ""
+            msg_body = parts[1] if len(parts) > 1 else ""
+            if role in ("system", "assistant") and msg_body:
+                _scan_text(
+                    msg_body,
+                    location=f"modelfile:MESSAGE:{role}",
+                    is_template=True,
+                    allow_urls=False,
+                    findings=findings,
+                )
+        elif cmd == "PARAMETER":
+            _scan_text(
+                val,
+                location="modelfile:PARAMETER",
+                is_template=False,
+                allow_urls=True,
+                findings=findings,
+            )
+
+    status = _aggregate_status(findings)
+    return {
+        "file": name,
+        "kind": "modelfile",
+        "bytes": len(text.encode("utf-8")),
+        "directives": len(directives),
+        "status": status,
+        "flagged": status in ("SUSPICIOUS", "DANGEROUS"),
+        "incomplete": False,
+        "findings": findings,
+    }
+
+
+def scan_modelfile_file(
+    path: Path | str,
+    *,
+    max_bytes: int = SIDECAR_MAX_BYTES,
+    display_name: str | None = None,
+    _fd: int | None = None,
+) -> dict[str, Any]:
+    """Safely read (bounded, FIFO-safe) and scan a local Ollama Modelfile."""
+    p = Path(path)
+    fd = _open_regular_fd(p, follow=True) if _fd is None else _fd
+    name = display_name or str(p)
+    with os.fdopen(fd, "rb") as fh:
+        file_size = os.fstat(fh.fileno()).st_size
+        raw = fh.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        return {
+            "file": name,
+            "kind": "modelfile",
+            "bytes": file_size,
+            "skipped": True,
+            "skip_reason": f"exceeds {max_bytes} byte limit",
+            "status": "INCOMPLETE",
+            "flagged": False,
+            "incomplete": True,
+            "findings": [],
+        }
+    return scan_modelfile_text(raw.decode("utf-8", "replace"), name=name, family=_infer_model_family(str(p)))
+
+
+def _scan_gguf_safe(
+    path: Path,
+    *,
+    compute_sha256: bool = False,
+    family: str | None = None,
+    display_name: str | None = None,
+    _fd: int | None = None,
+    _out_templates: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    label = display_name or str(path)
+    try:
+        rep = scan_gguf(
+            path,
+            compute_sha256=compute_sha256,
+            family=family,
+            _fd=_fd,
+            _out_templates=_out_templates,
+        )
+        if display_name is not None:
+            rep["file"] = display_name
+        return rep
+    except ValueError as exc:
+        if "sharded GGUF" in str(exc):
+            try:
+                fd_s = _open_regular_fd(path, follow=False)
+                with os.fdopen(fd_s, "rb") as fh_s:
+                    index = gguf.read_index(fh_s, adapter=False, header_only=True)
+                findings_s: list[dict[str, Any]] = []
+                alignment = int(index.fields.get("general.alignment", 32))
+                is_lora = (
+                    index.fields.get("general.type") == "adapter"
+                    or index.fields.get("adapter.type") == "lora"
+                )
+                _inspect_gguf_tensors(index, alignment, findings_s)
+                template_keys = _scan_gguf_metadata(index, is_lora=is_lora, findings=findings_s, family=family)
+                if _out_templates is not None:
+                    for k in template_keys:
+                        val = index.fields.get(k)
+                        if isinstance(val, str) and val.strip():
+                            _out_templates[k] = val
+                flagged_s = any(f["severity"] in ("CRITICAL", "HIGH") for f in findings_s)
+                return {
+                    "file": label,
+                    "bytes": index.size,
+                    "sha256": None,
+                    "kind": "lora_adapter" if is_lora else "base_model",
+                    "architecture": index.fields.get("general.architecture"),
+                    "n_tensors": len(index.tensors),
+                    "n_metadata_keys": len(index.fields),
+                    "chat_template_keys": template_keys,
+                    "eof_check": "header_only_sharded",
+                    "expected_eof": None,
+                    "trailing_bytes": None,
+                    "incomplete": True,
+                    "status": "FLAGGED" if flagged_s else "INCOMPLETE",
+                    "flagged": flagged_s,
+                    "findings": findings_s,
+                }
+            except (ValueError, OSError) as shard_exc:
+                exc = shard_exc
+        return {
+            "file": label,
+            "bytes": 0,
+            "sha256": None,
+            "kind": "invalid_gguf",
+            "architecture": None,
+            "n_tensors": 0,
+            "n_metadata_keys": 0,
+            "chat_template_keys": [],
+            "eof_check": "invalid_header",
+            "expected_eof": None,
+            "trailing_bytes": None,
+            "status": "FLAGGED",
+            "flagged": True,
+            "findings": [{
+                "severity": "CRITICAL",
+                "code": "invalid_gguf_header",
+                "location": _bound_text(label),
+                "detail": f"Invalid GGUF file {_bound_text(label)}: {exc}",
+            }],
+        }
+    except OSError as exc:
+        return {
+            "file": label,
+            "bytes": 0,
+            "sha256": None,
+            "kind": "invalid_gguf",
+            "architecture": None,
+            "n_tensors": 0,
+            "n_metadata_keys": 0,
+            "chat_template_keys": [],
+            "eof_check": "invalid_header",
+            "expected_eof": None,
+            "trailing_bytes": None,
+            "status": "FLAGGED",
+            "flagged": True,
+            "findings": [{
+                "severity": "CRITICAL",
+                "code": "invalid_gguf_header",
+                "location": _bound_text(label),
+                "detail": f"Invalid GGUF file {_bound_text(label)}: {exc}",
+            }],
+        }
+
+
+def _resolve_contained_file(path: Path, allowed_roots: Path | tuple[Path, ...]) -> Path | None:
+    """Resolve `path` (following symlinks) only if the target is a regular file inside `allowed_roots`."""
+    roots = (allowed_roots,) if isinstance(allowed_roots, Path) else allowed_roots
+    try:
+        target_real = os.path.realpath(path)
+        contained = False
+        for root in roots:
+            root_real = os.path.realpath(root)
+            if os.path.commonpath([root_real, target_real]) == root_real:
+                contained = True
+                break
+        if not contained:
+            return None
+        st = os.stat(target_real)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        return Path(target_real)
+    except (OSError, ValueError):
+        return None
+
+
+def _default_ollama_dir() -> Path:
+    env = os.environ.get("OLLAMA_MODELS")
+    if env:
+        return Path(env)
+    return Path.home() / ".ollama" / "models"
+
+
+def _default_lm_studio_dirs() -> list[Path]:
+    home = Path.home()
+    return [home / ".lmstudio" / "models", home / ".cache" / "lm-studio" / "models"]
+
+
+def _default_hf_hub_dir() -> Path:
+    if env := os.environ.get("HF_HUB_CACHE"):
+        return Path(env)
+    if env := os.environ.get("HF_HOME"):
+        return Path(env) / "hub"
+    return Path.home() / ".cache" / "huggingface" / "hub"
+
+
+def _record_local_item(
+    *,
+    source: str,
+    kind: str,
+    target: str,
+    rep: dict[str, Any],
+    items: list[dict[str, Any]],
+    findings: list[dict[str, Any]],
+    source_counts: dict[str, int],
+) -> None:
+    status = rep.get("status", "CLEAN")
+    if status == "FLAGGED":
+        norm_status = "DANGEROUS" if any(f.get("severity") == "CRITICAL" for f in rep.get("findings", [])) else "SUSPICIOUS"
+    else:
+        norm_status = status
+    item_findings = rep.get("findings", [])
+    items.append({
+        "source": source,
+        "kind": kind,
+        "target": target,
+        "status": norm_status,
+        "finding_count": len(item_findings),
+    })
+    source_counts[source] = source_counts.get(source, 0) + 1
+    for f in item_findings:
+        _append_finding(findings, {**f, "file": target, "source": source}, limit=MAX_AGGREGATE_FINDINGS)
+
+
+def _scan_ollama_local(
+    ollama_dir: Path,
+    *,
+    compute_sha256: bool,
+    items: list[dict[str, Any]],
+    findings: list[dict[str, Any]],
+    skipped_files: list[dict[str, Any]],
+    source_counts: dict[str, int],
+) -> None:
+    manifests_dir = ollama_dir / "manifests"
+    blobs_dir = ollama_dir / "blobs"
+    if manifests_dir.is_symlink() or blobs_dir.is_symlink():
+        skipped_files.append({"file": str(ollama_dir), "reason": "refusing symlinked Ollama manifests or blobs directory"})
+        return
+    if not manifests_dir.is_dir():
+        if blobs_dir.is_dir():
+            skipped_files.append({"file": str(manifests_dir), "reason": "Ollama manifests directory is missing"})
+        return
+    if not blobs_dir.is_dir():
+        skipped_files.append({"file": str(blobs_dir), "reason": "Ollama blobs directory is missing; manifests cannot be verified"})
+        return
+    # Deduplicate by (resolved_blob_path, inspect_kind, family) so a params layer never suppresses
+    # template/gguf checks AND different model families still get family-specific template drift checks.
+    seen_inspections: set[tuple[str, str, str]] = set()
+    # Retain only bounded (norm_hash, has_risk, looks_jinja) fingerprints per blob for cross-tag sibling checks.
+    gguf_tpl_cache: dict[tuple[str, str], tuple[str, bool, bool]] = {}
+    tpl_cache: dict[tuple[str, str], tuple[str, bool, bool]] = {}
+    for cur_root, dirs, files in os.walk(manifests_dir, followlinks=False):
+        pruned_dirs: list[str] = []
+        for d in sorted(dirs):
+            dp = Path(cur_root) / d
+            if dp.is_symlink():
+                skipped_files.append({"file": str(dp), "reason": "refusing symlinked directory in Ollama manifests"})
+                continue
+            pruned_dirs.append(d)
+        dirs[:] = pruned_dirs
+        for fname in sorted(files):
+            mpath = Path(cur_root) / fname
+            if mpath.is_symlink():
+                skipped_files.append({"file": str(mpath), "reason": "refusing symlinked Ollama manifest"})
+                continue
+            rel_model = mpath.relative_to(manifests_dir).as_posix()
+            family = _infer_model_family(rel_model)
+            try:
+                fd = _open_regular_fd(mpath, follow=False)
+                with os.fdopen(fd, "rb") as fh:
+                    raw = fh.read(SIDECAR_MAX_BYTES + 1)
+                if len(raw) > SIDECAR_MAX_BYTES:
+                    skipped_files.append({"file": str(mpath), "reason": "manifest exceeds size limit"})
+                    continue
+                manifest = json.loads(raw.decode("utf-8"))
+            except (OSError, ValueError, RecursionError) as exc:
+                skipped_files.append({"file": str(mpath), "reason": f"manifest read failed: {exc}"})
+                continue
+            if not isinstance(manifest, dict) or not isinstance(manifest.get("layers"), list):
+                continue
+
+            model_jinja_siblings: list[tuple[str, str, str, bool]] = []
+            for layer in manifest["layers"]:
+                if not isinstance(layer, dict):
+                    continue
+                media = str(layer.get("mediaType") or "")
+                digest = str(layer.get("digest") or "")
+                dm = _OLLAMA_SHA_DIGEST_RE.fullmatch(digest)
+                if not dm:
+                    if digest:
+                        skipped_files.append({"file": str(mpath), "reason": f"invalid layer digest: {_bound_text(digest, 64)}"})
+                    continue
+                if media not in (
+                    _OLLAMA_MODEL_MEDIA,
+                    _OLLAMA_ADAPTER_MEDIA,
+                    _OLLAMA_TEMPLATE_MEDIA,
+                    _OLLAMA_SYSTEM_MEDIA,
+                    _OLLAMA_PARAMS_MEDIA,
+                ):
+                    continue
+                blob_path = blobs_dir / f"sha256-{dm.group(1)}"
+                resolved = _resolve_contained_file(blob_path, blobs_dir)
+                if resolved is None:
+                    skipped_files.append({
+                        "file": str(blob_path),
+                        "reason": f"missing or escaping Ollama blob referenced by {rel_model}",
+                    })
+                    continue
+                real_key = str(resolved)
+                display = f"{rel_model} ({blob_path.name[:19]})"
+                fam_key = family or ""
+                if media in (_OLLAMA_MODEL_MEDIA, _OLLAMA_ADAPTER_MEDIA):
+                    dedup_key = (real_key, "gguf", fam_key)
+                    fp_key = (real_key, fam_key)
+                    if dedup_key not in seen_inspections:
+                        seen_inspections.add(dedup_key)
+                        tpls: dict[str, str] = {}
+                        rep = _scan_gguf_safe(
+                            resolved,
+                            compute_sha256=compute_sha256,
+                            family=family,
+                            display_name=display,
+                            _out_templates=tpls,
+                        )
+                        _record_local_item(
+                            source="ollama",
+                            kind="gguf",
+                            target=str(blob_path),
+                            rep=rep,
+                            items=items,
+                            findings=findings,
+                            source_counts=source_counts,
+                        )
+                        if "tokenizer.chat_template" in tpls:
+                            gguf_tpl_cache[fp_key] = _template_fingerprint(tpls["tokenizer.chat_template"])
+                    if fp_key in gguf_tpl_cache:
+                        h_val, risk_val, _ = gguf_tpl_cache[fp_key]
+                        model_jinja_siblings.append(("gguf:tokenizer.chat_template", str(blob_path), h_val, risk_val))
+                elif media == _OLLAMA_TEMPLATE_MEDIA:
+                    dedup_key = (real_key, "template", fam_key)
+                    fp_key = (real_key, fam_key)
+                    if dedup_key not in seen_inspections:
+                        seen_inspections.add(dedup_key)
+                        try:
+                            fd_b = _open_regular_fd(resolved, follow=False)
+                            with os.fdopen(fd_b, "rb") as fh_b:
+                                braw = fh_b.read(SIDECAR_MAX_BYTES + 1)
+                            if len(braw) > SIDECAR_MAX_BYTES:
+                                skipped_files.append({"file": str(blob_path), "reason": "template blob exceeds size limit"})
+                                continue
+                            btext = braw.decode("utf-8", "replace")
+                        except (OSError, ValueError) as exc:
+                            skipped_files.append({"file": str(blob_path), "reason": f"template read failed: {exc}"})
+                            continue
+                        rep = scan_sidecar_text(btext, name=f"{rel_model}/chat_template.jinja", is_json=False, family=family)
+                        _record_local_item(
+                            source="ollama",
+                            kind="template",
+                            target=str(blob_path),
+                            rep=rep,
+                            items=items,
+                            findings=findings,
+                            source_counts=source_counts,
+                        )
+                        tpl_cache[fp_key] = _template_fingerprint(btext)
+                    if fp_key in tpl_cache:
+                        h_val, risk_val, is_jinja = tpl_cache[fp_key]
+                        if is_jinja:
+                            model_jinja_siblings.append(("ollama:template", str(blob_path), h_val, risk_val))
+                elif media == _OLLAMA_SYSTEM_MEDIA:
+                    dedup_key = (real_key, "system", "")
+                    if dedup_key in seen_inspections:
+                        continue
+                    seen_inspections.add(dedup_key)
+                    try:
+                        fd_b = _open_regular_fd(resolved, follow=False)
+                        with os.fdopen(fd_b, "rb") as fh_b:
+                            braw = fh_b.read(SIDECAR_MAX_BYTES + 1)
+                        if len(braw) > SIDECAR_MAX_BYTES:
+                            skipped_files.append({"file": str(blob_path), "reason": "system blob exceeds size limit"})
+                            continue
+                        stext = braw.decode("utf-8", "replace")
+                    except (OSError, ValueError) as exc:
+                        skipped_files.append({"file": str(blob_path), "reason": f"system read failed: {exc}"})
+                        continue
+                    s_findings: list[dict[str, Any]] = []
+                    _scan_text(stext, location="ollama:SYSTEM", is_template=True, allow_urls=True, findings=s_findings)
+                    if not any(f["code"] == "template_exfil_url" for f in s_findings):
+                        m_url = URL_RE.search(stext)
+                        if m_url:
+                            _append_finding(s_findings, {
+                                "severity": "MEDIUM",
+                                "code": "embedded_url_in_system_prompt",
+                                "location": "ollama:SYSTEM",
+                                "detail": f"URL embedded in ollama:SYSTEM: {_bound_text(m_url.group(0), 120)}",
+                                "excerpt": _excerpt(stext, m_url.start(), m_url.end()),
+                            })
+                    st_status = _aggregate_status(s_findings)
+                    _record_local_item(
+                        source="ollama",
+                        kind="system",
+                        target=str(blob_path),
+                        rep={"status": st_status, "findings": s_findings},
+                        items=items,
+                        findings=findings,
+                        source_counts=source_counts,
+                    )
+                elif media == _OLLAMA_PARAMS_MEDIA:
+                    dedup_key = (real_key, "params", "")
+                    if dedup_key in seen_inspections:
+                        continue
+                    seen_inspections.add(dedup_key)
+                    rep = scan_sidecar_file(resolved, display_name=f"{rel_model}/params.json")
+                    if rep.get("skipped"):
+                        skipped_files.append({"file": str(blob_path), "reason": rep["skip_reason"]})
+                    else:
+                        _record_local_item(
+                            source="ollama",
+                            kind="params",
+                            target=str(blob_path),
+                            rep=rep,
+                            items=items,
+                            findings=findings,
+                            source_counts=source_counts,
+                        )
+            _check_chat_template_siblings(model_jinja_siblings, findings=findings, source_tag="ollama")
+
+
+def _scan_lm_studio_dir(
+    lm_dir: Path,
+    *,
+    compute_sha256: bool,
+    items: list[dict[str, Any]],
+    findings: list[dict[str, Any]],
+    skipped_files: list[dict[str, Any]],
+    source_counts: dict[str, int],
+) -> None:
+    if lm_dir.is_symlink():
+        skipped_files.append({"file": str(lm_dir), "reason": "refusing symlinked LM Studio models directory"})
+        return
+    if not lm_dir.is_dir():
+        return
+    for cur_root, dirs, files in os.walk(lm_dir, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not (Path(cur_root) / d).is_symlink())
+        cur_path = Path(cur_root)
+        family = _infer_model_family(cur_path.relative_to(lm_dir).as_posix() if cur_path != lm_dir else lm_dir.name)
+        dir_tpl_siblings: list[tuple[str, str, str, bool]] = []
+        for fname in sorted(files):
+            fp = cur_path / fname
+            if fp.is_symlink():
+                continue
+            low = fname.lower()
+            if low.endswith(PICKLE_SUFFIXES):
+                skipped_files.append({"file": str(fp), "reason": PICKLE_SKIP_REASON})
+                continue
+            if low.endswith(".gguf"):
+                tpls: dict[str, str] = {}
+                rep = _scan_gguf_safe(fp, compute_sha256=compute_sha256, family=family, _out_templates=tpls)
+                _record_local_item(
+                    source="lm_studio",
+                    kind="gguf",
+                    target=str(fp),
+                    rep=rep,
+                    items=items,
+                    findings=findings,
+                    source_counts=source_counts,
+                )
+                if "tokenizer.chat_template" in tpls:
+                    h_val, risk_val, _ = _template_fingerprint(tpls["tokenizer.chat_template"])
+                    dir_tpl_siblings.append(("gguf:tokenizer.chat_template", str(fp), h_val, risk_val))
+            elif is_sidecar_filename(fname):
+                tpls = {}
+                try:
+                    rep = scan_sidecar_file(fp, display_name=str(fp), family=family, _out_templates=tpls)
+                except (OSError, ValueError, RecursionError) as exc:
+                    skipped_files.append({"file": str(fp), "reason": str(exc)})
+                    continue
+                if rep.get("skipped"):
+                    skipped_files.append({"file": str(fp), "reason": rep["skip_reason"]})
+                    continue
+                kind = "template" if (low.endswith((".jinja", ".jinja2", ".j2")) or low.startswith("chat_template") or low == "tokenizer_config.json") else "sidecar"
+                _record_local_item(
+                    source="lm_studio",
+                    kind=kind,
+                    target=str(fp),
+                    rep=rep,
+                    items=items,
+                    findings=findings,
+                    source_counts=source_counts,
+                )
+                if "default" in tpls:
+                    h_val, risk_val, _ = _template_fingerprint(tpls["default"])
+                    dir_tpl_siblings.append((fname, str(fp), h_val, risk_val))
+        _check_chat_template_siblings(dir_tpl_siblings, findings=findings, source_tag="lm_studio")
+
+
+def _scan_hf_cache_dir(
+    hub_dir: Path,
+    *,
+    compute_sha256: bool,
+    items: list[dict[str, Any]],
+    findings: list[dict[str, Any]],
+    skipped_files: list[dict[str, Any]],
+    source_counts: dict[str, int],
+) -> None:
+    if hub_dir.is_symlink():
+        skipped_files.append({"file": str(hub_dir), "reason": "refusing symlinked HF cache hub directory"})
+        return
+    if not hub_dir.is_dir():
+        return
+    seen_inspections: set[tuple[str, str]] = set()
+    tpl_fp_cache: dict[tuple[str, str], tuple[str, bool, bool]] = {}
+    shared_blobs = hub_dir / "blobs"
+    shared_blobs_valid = shared_blobs.is_dir() and not shared_blobs.is_symlink()
+    if shared_blobs.is_symlink():
+        skipped_files.append({"file": str(shared_blobs), "reason": "refusing symlinked HF shared blobs directory"})
+
+    for model_dir in sorted(hub_dir.iterdir()):
+        if not model_dir.name.startswith("models--"):
+            continue
+        if model_dir.is_symlink():
+            skipped_files.append({"file": str(model_dir), "reason": "refusing symlinked HF model cache directory"})
+            continue
+        if not model_dir.is_dir():
+            continue
+        snaps_dir = model_dir / "snapshots"
+        blobs_dir = model_dir / "blobs"
+        if snaps_dir.is_symlink():
+            skipped_files.append({"file": str(snaps_dir), "reason": "refusing symlinked HF snapshots directory"})
+            continue
+        if not snaps_dir.is_dir():
+            continue
+        if blobs_dir.is_symlink():
+            skipped_files.append({"file": str(blobs_dir), "reason": "refusing symlinked HF blobs directory"})
+            continue
+        repo_label = model_dir.name[len("models--") :].replace("--", "/", 1)
+        family = _infer_model_family(repo_label)
+        roots: list[Path] = []
+        if blobs_dir.is_dir() and not blobs_dir.is_symlink():
+            roots.append(blobs_dir)
+        if shared_blobs_valid:
+            roots.append(shared_blobs)
+        allowed_roots = tuple(roots)
+        for snap_dir in sorted(snaps_dir.iterdir()):
+            if snap_dir.is_symlink():
+                skipped_files.append({"file": str(snap_dir), "reason": "refusing symlinked HF snapshot directory"})
+                continue
+            if not snap_dir.is_dir():
+                continue
+            for cur_root, dirs, files in os.walk(snap_dir, followlinks=False):
+                pruned: list[str] = []
+                for d in sorted(dirs):
+                    dp = Path(cur_root) / d
+                    if dp.is_symlink():
+                        skipped_files.append({"file": str(dp), "reason": "refusing symlinked directory inside HF snapshot"})
+                        continue
+                    pruned.append(d)
+                dirs[:] = pruned
+                cur_path = Path(cur_root)
+                # Group sibling chat_template comparisons strictly by containing directory.
+                dir_tpl_siblings: list[tuple[str, str, str, bool]] = []
+                for fname in sorted(files):
+                    entry = cur_path / fname
+                    low = fname.lower()
+                    is_pickle = low.endswith(PICKLE_SUFFIXES)
+                    is_gguf = low.endswith(".gguf")
+                    is_tok = low == "tokenizer_config.json"
+                    is_tpl = low.startswith("chat_template") and (low.endswith((".jinja", ".jinja2", ".j2")) or low == "chat_template")
+                    is_cfg = low == "config.json"
+                    if not (is_pickle or is_gguf or is_tok or is_tpl or is_cfg):
+                        continue
+                    rel_in_snap = entry.relative_to(snap_dir).as_posix()
+                    display = f"{repo_label}/{rel_in_snap}"
+                    if is_pickle:
+                        skipped_files.append({"file": display, "reason": PICKLE_SKIP_REASON})
+                        continue
+                    if entry.is_symlink():
+                        if not allowed_roots:
+                            skipped_files.append({"file": str(entry), "reason": "symlink escapes HF cache blobs dir"})
+                            continue
+                        resolved = _resolve_contained_file(entry, allowed_roots)
+                        if resolved is None:
+                            skipped_files.append({"file": str(entry), "reason": "symlink escapes HF cache blobs dir"})
+                            continue
+                    else:
+                        resolved = _resolve_contained_file(entry, snap_dir)
+                        if resolved is None:
+                            skipped_files.append({"file": str(entry), "reason": "refusing non-regular or escaping file in HF snapshot"})
+                            continue
+                    real_key = str(resolved)
+                    fam_key = family or ""
+                    if is_gguf:
+                        dedup_key = (real_key, "gguf", fam_key)
+                        if dedup_key not in seen_inspections:
+                            seen_inspections.add(dedup_key)
+                            tpls: dict[str, str] = {}
+                            rep = _scan_gguf_safe(
+                                resolved,
+                                compute_sha256=compute_sha256,
+                                family=family,
+                                display_name=display,
+                                _out_templates=tpls,
+                            )
+                            _record_local_item(
+                                source="hf_cache",
+                                kind="gguf",
+                                target=display,
+                                rep=rep,
+                                items=items,
+                                findings=findings,
+                                source_counts=source_counts,
+                            )
+                            if "tokenizer.chat_template" in tpls:
+                                tpl_fp_cache[dedup_key] = _template_fingerprint(tpls["tokenizer.chat_template"])
+                        if dedup_key in tpl_fp_cache:
+                            h_val, risk_val, _ = tpl_fp_cache[dedup_key]
+                            dir_tpl_siblings.append(("gguf:tokenizer.chat_template", display, h_val, risk_val))
+                    else:
+                        kind_key = "tok" if is_tok else ("tpl" if is_tpl else "cfg")
+                        dedup_key = (real_key, kind_key, fam_key)
+                        if dedup_key not in seen_inspections:
+                            seen_inspections.add(dedup_key)
+                            tpls = {}
+                            try:
+                                rep = scan_sidecar_file(resolved, display_name=display, family=family, _out_templates=tpls)
+                            except (OSError, ValueError, RecursionError) as exc:
+                                skipped_files.append({"file": display, "reason": str(exc)})
+                                continue
+                            if rep.get("skipped"):
+                                skipped_files.append({"file": display, "reason": rep["skip_reason"]})
+                                continue
+                            kind = "template" if (is_tpl or is_tok) else "config"
+                            _record_local_item(
+                                source="hf_cache",
+                                kind=kind,
+                                target=display,
+                                rep=rep,
+                                items=items,
+                                findings=findings,
+                                source_counts=source_counts,
+                            )
+                            if (is_tok or is_tpl) and "default" in tpls:
+                                tpl_fp_cache[dedup_key] = _template_fingerprint(tpls["default"])
+                        if (is_tok or is_tpl) and dedup_key in tpl_fp_cache:
+                            h_val, risk_val, _ = tpl_fp_cache[dedup_key]
+                            dir_tpl_siblings.append((rel_in_snap, display, h_val, risk_val))
+                _check_chat_template_siblings(dir_tpl_siblings, findings=findings, source_tag="hf_cache")
+
+
+def scan_local(
+    *,
+    ollama_dir: Path | None = None,
+    lm_studio_dirs: list[Path] | None = None,
+    hf_cache_dir: Path | None = None,
+    extra_paths: list[Path] | None = None,
+    compute_sha256: bool = False,
+) -> dict[str, Any]:
+    """Scan local Ollama, LM Studio, and Hugging Face Hub model caches plus optional loose paths."""
+    eff_ollama = Path(ollama_dir) if ollama_dir is not None else _default_ollama_dir()
+    eff_lm = [Path(d) for d in lm_studio_dirs] if lm_studio_dirs is not None else _default_lm_studio_dirs()
+    eff_hf = Path(hf_cache_dir) if hf_cache_dir is not None else _default_hf_hub_dir()
+
+    items: list[dict[str, Any]] = []
+    findings: list[dict[str, Any]] = []
+    skipped_files: list[dict[str, Any]] = []
+    source_counts: dict[str, int] = {"ollama": 0, "lm_studio": 0, "hf_cache": 0, "modelfile": 0, "file": 0}
+
+    ollama_found = (eff_ollama / "manifests").is_dir() or (eff_ollama / "blobs").is_dir()
+    if ollama_found:
+        _scan_ollama_local(
+            eff_ollama,
+            compute_sha256=compute_sha256,
+            items=items,
+            findings=findings,
+            skipped_files=skipped_files,
+            source_counts=source_counts,
+        )
+
+    lm_found_paths: list[str] = []
+    for d in eff_lm:
+        if d.is_dir():
+            lm_found_paths.append(str(d))
+            _scan_lm_studio_dir(
+                d,
+                compute_sha256=compute_sha256,
+                items=items,
+                findings=findings,
+                skipped_files=skipped_files,
+                source_counts=source_counts,
+            )
+
+    hf_found = eff_hf.is_dir()
+    if hf_found:
+        _scan_hf_cache_dir(
+            eff_hf,
+            compute_sha256=compute_sha256,
+            items=items,
+            findings=findings,
+            skipped_files=skipped_files,
+            source_counts=source_counts,
+        )
+
+    explicit_paths: list[str] = []
+    for fp in extra_paths or ():
+        p = Path(fp)
+        explicit_paths.append(str(p))
+        rep = scan_path(p, compute_sha256=compute_sha256)
+        kind = rep.get("kind", "file")
+        src = "modelfile" if kind == "modelfile" else "file"
+        _record_local_item(
+            source=src,
+            kind=kind,
+            target=str(p),
+            rep=rep,
+            items=items,
+            findings=findings,
+            source_counts=source_counts,
+        )
+
+    incomplete = bool(skipped_files) or any(it["status"] == "INCOMPLETE" for it in items)
+    status = _aggregate_status(findings, incomplete=incomplete)
+    return {
+        "kind": "local_scan",
+        "target": "local",
+        "status": status,
+        "flagged": status in ("SUSPICIOUS", "DANGEROUS"),
+        "incomplete": incomplete,
+        "items_scanned": len(items),
+        "sources": {
+            "ollama": {"paths": [str(eff_ollama)], "found": ollama_found, "items": source_counts["ollama"]},
+            "lm_studio": {"paths": [str(d) for d in eff_lm], "found": bool(lm_found_paths), "items": source_counts["lm_studio"]},
+            "hf_cache": {"paths": [str(eff_hf)], "found": hf_found, "items": source_counts["hf_cache"]},
+            "explicit": {"paths": explicit_paths, "found": bool(explicit_paths), "items": source_counts["modelfile"] + source_counts["file"]},
+        },
+        "items": items,
         "skipped_files": skipped_files,
         "findings": findings,
     }
@@ -1858,24 +3566,99 @@ def _format_findings_lines(findings: list[dict[str, Any]], *, empty_msg: str) ->
 def format_report(report: dict[str, Any]) -> str:
     """Format a concise human-readable scan report with all untrusted fields terminal-escaped."""
     kind = report.get("kind")
+    if kind == "local_scan":
+        srcs = report.get("sources", {})
+        src_summary = ", ".join(
+            f"{k}={v['items']}"
+            for k, v in srcs.items()
+            if v.get("found") or v.get("items")
+        ) or "none found"
+        n_find = len(report.get("findings", []))
+        lines = [
+            f"Local scan: {report['items_scanned']} items checked ({src_summary}) - {n_find} findings ({report['status']})",
+        ]
+        if report.get("items"):
+            lines.append("")
+            lines.append(f"{'SOURCE':<11} {'STATUS':<10} {'KIND':<10} TARGET")
+            for it in report["items"]:
+                lines.append(
+                    f"{_sanitize_terminal(it['source']):<11} "
+                    f"{_sanitize_terminal(it['status']):<10} "
+                    f"{_sanitize_terminal(it['kind']):<10} "
+                    f"{_sanitize_terminal(it['target'])}"
+                )
+        if report.get("skipped_files"):
+            lines.append("")
+            lines.append(f"Skipped ({len(report['skipped_files'])}):")
+            for s in report["skipped_files"][:20]:
+                lines.append(f"  {_sanitize_terminal(s['file'])}: {_sanitize_terminal(s['reason'])}")
+        if report.get("findings"):
+            lines.append("")
+            lines.append(f"Findings ({len(report['findings'])}):")
+            for f in report["findings"]:
+                target = f.get("file") or f.get("location") or ""
+                lines.append(
+                    f"  [{f['severity']}] {_sanitize_terminal(f['code'])}  {_sanitize_terminal(target)}"
+                )
+                lines.append(f"    {_sanitize_terminal(f['detail'])}")
+        return "\n".join(lines)
+
+    if kind == "modelfile":
+        lines = [
+            f"STATUS: {report['status']} (modelfile)",
+            f"File: {_sanitize_terminal(report['file'])} ({report['bytes']:,} bytes, directives={report.get('directives', 0)})",
+        ]
+        lines.extend(
+            _format_findings_lines(
+                report["findings"],
+                empty_msg="Findings: 0 (no poisoned templates, hidden instructions, tool hijacks, or stealth Unicode detected)",
+            )
+        )
+        return "\n".join(lines)
+
     if kind in ("directory", "hf_repo"):
+        repo_files_note = (
+            f", repo_files={report['siblings_checked']}"
+            if kind == "hf_repo" and "siblings_checked" in report
+            else ""
+        )
         lines = [
             f"STATUS: {report['status']} ({kind})",
             f"Target: {_sanitize_terminal(report['target'])}",
-            (
-                f"Files scanned: {report['files_scanned']} "
-                f"(gguf={len(report['gguf_reports'])}, sidecars={len(report['sidecar_reports'])}, "
-                f"skipped={len(report.get('skipped_files', []))})"
-            ),
         ]
+        if kind == "hf_repo" and report.get("revision"):
+            pin_label = "pinned commit SHA" if report.get("revision_pinned") else "unpinned moving ref"
+            sha_note = (
+                f", commit={_sanitize_terminal(report['commit_sha'][:12])}"
+                if report.get("commit_sha") and not report.get("revision_pinned")
+                else ""
+            )
+            lines.append(f"Revision: {_sanitize_terminal(report['revision'])} ({pin_label}{sha_note})")
+        lines.append(
+            f"Files scanned: {report['files_scanned']} "
+            f"(gguf={len(report['gguf_reports'])}, sidecars={len(report['sidecar_reports'])}, "
+            f"skipped={len(report.get('skipped_files', []))}{repo_files_note})"
+        )
         if kind == "hf_repo" and report["gguf_reports"]:
             lines.append("EOF check: header_only_remote (trailing bytes not checked on partial remote GGUF headers)")
         if report.get("incomplete"):
             lines.append("Coverage: INCOMPLETE (one or more files were skipped, unreadable, or exceeded header/size budget)")
+        if report.get("skipped_files"):
+            lines.append("")
+            lines.append(f"Skipped ({len(report['skipped_files'])}):")
+            for s in report["skipped_files"][:20]:
+                lines.append(f"  {_sanitize_terminal(s['file'])}: {_sanitize_terminal(s['reason'])}")
+        empty_msg = (
+            "Findings: 0 (no trojan chat templates, sidecar payloads, "
+            "bundled binaries, remote-code hooks, or metadata anomalies detected)"
+            if kind == "hf_repo"
+            else "Findings: 0 (no trojan chat templates, sidecar payloads, "
+            "remote-code hooks, or metadata anomalies detected)"
+        )
         lines.extend(
             _format_findings_lines(
                 report["findings"],
-                empty_msg="Findings: 0 (no trojan chat templates, sidecar payloads, or metadata anomalies detected)",
+                empty_msg=empty_msg,
             )
         )
         return "\n".join(lines)
@@ -1901,6 +3684,8 @@ def format_report(report: dict[str, Any]) -> str:
     ]
     if report.get("sha256"):
         lines.append(f"SHA-256: {report['sha256']}")
+    if report.get("skip_reason"):
+        lines.append(f"Skipped: {_sanitize_terminal(report['skip_reason'])}")
     lines.append(
         f"Tensors: {report['n_tensors']} | Metadata keys: {report['n_metadata_keys']} | "
         f"EOF check: {_sanitize_terminal(report['eof_check'])} (trailing={report['trailing_bytes']})"
@@ -1925,16 +3710,29 @@ def main(argv: list[str] | None = None) -> int:
         prog="cold-cartridge scan",
         description="Statically scan GGUF models/adapters, sidecar configs/templates, directories, or Hugging Face repos.",
     )
-    p.add_argument("files", nargs="*", type=Path, help="GGUF file(s), sidecar file(s), or directory(ies) to scan")
-    p.add_argument("--hf", metavar="OWNER/REPO", help="scan a Hugging Face repo (sidecars + 16 MiB GGUF headers, zero full weights)")
+    p.add_argument("files", nargs="*", type=Path, help="GGUF file(s), Modelfile(s), sidecar file(s), or directory(ies) to scan")
+    p.add_argument(
+        "--local",
+        action="store_true",
+        help="scan local Ollama, LM Studio, and Hugging Face Hub model caches (plus any passed paths); offline, stdlib-only",
+    )
+    p.add_argument("--hf", metavar="OWNER/REPO", help="scan a Hugging Face repo (file list + sidecars + 16 MiB GGUF headers, zero full weights)")
+    p.add_argument(
+        "--revision",
+        default="main",
+        help="Hugging Face branch, tag, or 40-char commit SHA to scan with --hf (default: main)",
+    )
     p.add_argument("--max-gguf", type=int, default=4, help="max remote GGUF headers to inspect with --hf (default: 4)")
     p.add_argument("--max-sidecars", type=int, default=25, help="max remote sidecar files to inspect with --hf (default: 25)")
     p.add_argument("--json", dest="as_json", action="store_true", help="emit machine-readable JSON report")
     p.add_argument("--no-sha256", action="store_true", help="skip full-file SHA-256 hashing")
     p.add_argument("--strict", action="store_true", help="exit non-zero on MEDIUM warnings as well as HIGH/CRITICAL")
     args = p.parse_args(argv)
-    if not args.files and not args.hf:
-        print("FAIL: specify at least one file/directory path or --hf OWNER/REPO", file=sys.stderr)
+    if not args.files and not args.hf and not args.local:
+        print("FAIL: specify at least one file/directory path, --local, or --hf OWNER/REPO", file=sys.stderr)
+        return 1
+    if args.revision != "main" and not args.hf:
+        print("FAIL: --revision requires --hf OWNER/REPO", file=sys.stderr)
         return 1
     try:
         reports: list[dict[str, Any]] = []
@@ -1942,12 +3740,16 @@ def main(argv: list[str] | None = None) -> int:
             reports.append(
                 scan_hf_repo(
                     args.hf,
+                    revision=args.revision,
                     max_gguf=args.max_gguf,
                     max_sidecars=args.max_sidecars,
                 )
             )
-        for fp in args.files:
-            reports.append(scan_path(fp, compute_sha256=not args.no_sha256))
+        if args.local:
+            reports.append(scan_local(extra_paths=args.files, compute_sha256=False))
+        else:
+            for fp in args.files:
+                reports.append(scan_path(fp, compute_sha256=not args.no_sha256))
     except (OSError, ValueError, urllib.error.URLError) as exc:
         print(f"FAIL: {_sanitize_terminal(exc)}", file=sys.stderr)
         return 1
@@ -1967,3 +3769,7 @@ def main(argv: list[str] | None = None) -> int:
     ):
         return 2
     return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

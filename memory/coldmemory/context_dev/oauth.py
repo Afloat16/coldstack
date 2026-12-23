@@ -13,7 +13,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from enum import Enum
 from pathlib import Path
@@ -22,6 +22,7 @@ from typing import Any
 from .security import (
     DEFAULT_OAUTH_HOST,
     NoRedirectHandler,
+    SecurityError,
     atomic_write_text,
     ensure_private_dir,
     exclusive_file_lock,
@@ -33,16 +34,24 @@ from .security import (
 AUTHORIZE_URL = "https://www.context.dev/oauth2/authorize"
 TOKEN_URL = "https://www.context.dev/oauth2/token"
 REVOKE_URL = "https://www.context.dev/oauth2/revoke"
-DEFAULT_SCOPES = ("data:execute", "monitors:write")
+DEFAULT_SCOPES = ("data:execute", "monitors:write", "profile")
+DEFAULT_CLIENT_ID = "ctxt_app_Imv92_obrwwwgc_" "1KZWV0OqBYn6qdFNM80hb3-ImOoU"
+CONNECTED_APPS_URL = "https://context.dev/dashboard/connected-apps"
+RECONNECT_MESSAGE = (
+    "Context.dev access was removed: the sign-in expired or was disconnected in Connected apps "
+    f"({CONNECTED_APPS_URL}). Run `coldmemory context login` to connect again."
+)
 DEFAULT_CALLBACK_TIMEOUT_S = 300.0
 EXPIRY_SKEW_S = 60.0
 MAX_OAUTH_RESPONSE_BYTES = 1024 * 1024
 
 
-def default_token_path() -> Path:
+def default_token_path(*, home: str | Path | None = None, env: Mapping[str, str] | None = None) -> Path:
     """Resolve ${XDG_CONFIG_HOME:-$HOME/.config}/coldstack/context-oauth.json."""
-    xdg = (os.environ.get("XDG_CONFIG_HOME") or "").strip()
-    base = Path(xdg).expanduser() if xdg else (Path.home() / ".config")
+    env = os.environ if env is None else env
+    xdg = (env.get("XDG_CONFIG_HOME") or "").strip()
+    home_dir = Path.home() if home is None else Path(home).expanduser()
+    base = Path(xdg).expanduser() if xdg else home_dir / ".config"
     return base / "coldstack" / "context-oauth.json"
 
 
@@ -57,6 +66,10 @@ class AuthMode(str, Enum):
 
 class ContextAuthError(RuntimeError):
     """Raised when Context.dev authentication, OAuth PKCE, refresh, or scope checks fail."""
+
+    def __init__(self, message: str, *, error_code: str | None = None) -> None:
+        super().__init__(message)
+        self.error_code = error_code
 
 
 @dataclass
@@ -235,9 +248,14 @@ class ContextAuthManager:
         revoke_url: str = REVOKE_URL,
         allow_loopback_http: bool = False,
         timeout_s: float = 30.0,
+        home: str | Path | None = None,
+        env: Mapping[str, str] | None = None,
     ) -> None:
-        self.client_id = (client_id or os.environ.get("CONTEXT_DEV_OAUTH_CLIENT_ID") or "").strip() or None
-        self.token_path = Path(token_path).expanduser() if token_path is not None else default_token_path()
+        env = os.environ if env is None else env
+        self.client_id = (client_id or env.get("CONTEXT_DEV_OAUTH_CLIENT_ID") or "").strip() or DEFAULT_CLIENT_ID
+        default_oauth_path = default_token_path(home=home, env=env)
+        self.token_path = Path(token_path).expanduser() if token_path is not None else default_oauth_path
+        self._default_key_path = default_oauth_path.with_name("context-dev.key")
         self.scopes = tuple(scopes)
         self.authorize_url = validate_endpoint_url(
             authorize_url,
@@ -256,21 +274,37 @@ class ContextAuthManager:
         )
         self.allow_loopback_http = allow_loopback_http
         self.timeout_s = float(timeout_s)
-        self._api_key = self._resolve_static_api_key(api_key=api_key, key_file=key_file)
+        self._api_key = self._resolve_static_api_key(api_key=api_key, key_file=key_file, env=env)
 
     @staticmethod
-    def _resolve_static_api_key(*, api_key: str | None, key_file: str | Path | None) -> str | None:
+    def _resolve_static_api_key(
+        *, api_key: str | None, key_file: str | Path | None, env: Mapping[str, str],
+    ) -> str | None:
         if api_key and api_key.strip():
             return api_key.strip()
         if key_file is not None:
-            p = Path(key_file).expanduser()
-            raw = read_regular_file_bytes(p, require_0600=True, reject_hardlinks=True, max_bytes=4096)
-            val = raw.decode("utf-8").strip()
-            if not val:
-                raise ContextAuthError(f"API key file is empty: {p}")
-            return val
-        env_key = (os.environ.get("CONTEXT_DEV_API_KEY") or "").strip()
+            return ContextAuthManager._read_api_key_file(Path(key_file).expanduser())
+        env_key = (env.get("CONTEXT_DEV_API_KEY") or "").strip()
         return env_key or None
+
+    @staticmethod
+    def _read_api_key_file(path: Path) -> str:
+        raw = read_regular_file_bytes(path, require_0600=True, reject_hardlinks=True, max_bytes=4096)
+        try:
+            key = raw.decode("ascii").strip()
+        except UnicodeDecodeError:
+            raise ContextAuthError(f"API key file must contain a printable ASCII key: {path}") from None
+        if not key or not key.isprintable():
+            raise ContextAuthError(f"API key file must contain a printable ASCII key: {path}")
+        return key
+
+    def _load_default_api_key(self) -> str | None:
+        try:
+            return self._read_api_key_file(self._default_key_path)
+        except SecurityError as exc:
+            if isinstance(exc.__cause__, FileNotFoundError):
+                return None
+            raise
 
     def _lock_path(self) -> Path:
         return self.token_path.with_name(f".{self.token_path.name}.lock")
@@ -328,14 +362,14 @@ class ContextAuthManager:
                     payload = {}
                 return int(resp.status), payload
         except urllib.error.HTTPError as exc:
-            detail = ""
+            detail, err_code = "", None
             try:
                 err_raw = exc.read(4096).decode("utf-8", errors="replace").strip()
                 parsed = json.loads(err_raw) if err_raw else {}
                 if isinstance(parsed, dict):
-                    err_code = parsed.get("error") or ""
+                    err_code = str(parsed.get("error") or "") or None
                     err_desc = parsed.get("error_description") or parsed.get("message") or ""
-                    detail = f"{err_code}: {err_desc}".strip(": ") or err_raw
+                    detail = f"{err_code or ''}: {err_desc}".strip(": ") or err_raw
                 else:
                     detail = err_raw
             except (OSError, ValueError):
@@ -343,7 +377,10 @@ class ContextAuthManager:
             finally:
                 exc.close()
             detail = scrub_secret(detail, *hide_secrets)
-            raise ContextAuthError(f"OAuth request failed (HTTP {exc.code}): {detail[:240]}") from None
+            raise ContextAuthError(
+                f"OAuth request failed (HTTP {exc.code}): {detail[:240]}",
+                error_code=scrub_secret(err_code, *hide_secrets) if err_code else None,
+            ) from None
         except urllib.error.URLError as exc:
             raise ContextAuthError(f"OAuth request network failure: {scrub_secret(str(exc.reason), *hide_secrets)}") from None
 
@@ -439,15 +476,21 @@ class ContextAuthManager:
                 return current
             if not current.refresh_token:
                 raise ContextAuthError("Context.dev OAuth token expired and has no refresh_token; reconnect required.")
-            _, payload = self._post_form(
-                self.token_url,
-                {
-                    "grant_type": "refresh_token",
-                    "client_id": current.client_id,
-                    "refresh_token": current.refresh_token,
-                },
-                hide_secrets=(current.refresh_token, current.access_token),
-            )
+            try:
+                _, payload = self._post_form(
+                    self.token_url,
+                    {
+                        "grant_type": "refresh_token",
+                        "client_id": current.client_id,
+                        "refresh_token": current.refresh_token,
+                    },
+                    hide_secrets=(current.refresh_token, current.access_token),
+                )
+            except ContextAuthError as exc:
+                if exc.error_code != "invalid_grant":
+                    raise
+                self.token_path.unlink(missing_ok=True)
+                raise ContextAuthError(RECONNECT_MESSAGE, error_code="invalid_grant") from None
             updated = self._parse_token_response(payload, client_id=current.client_id, fallback_scope=current.scope)
             if not updated.refresh_token:
                 updated.refresh_token = current.refresh_token
@@ -481,6 +524,8 @@ class ContextAuthManager:
             return AuthMode.API_KEY
         if self.token_path.exists() or self.token_path.is_symlink():
             return AuthMode.OAUTH
+        if self._load_default_api_key():
+            return AuthMode.API_KEY
         return AuthMode.KEYLESS
 
     def get_bearer_token(
@@ -489,20 +534,28 @@ class ContextAuthManager:
         required_scope: str | None = None,
         allow_keyless: bool = False,
     ) -> tuple[AuthMode, str | None]:
-        """Resolve (AuthMode, bearer_token) preferring explicit API key, then OAuth (auto-refreshing), then keyless."""
+        """Prefer an explicit or environment API key, OAuth, the default key file, then keyless."""
         if self._api_key:
             return AuthMode.API_KEY, self._api_key
 
         record = self.load_oauth_record()
-        if record is not None:
-            if record.is_expired():
+        if record is not None and record.is_expired():
+            try:
                 record = self.refresh_oauth_token()
+            except ContextAuthError as exc:
+                if exc.error_code != "invalid_grant" or not self._load_default_api_key():
+                    raise
+                record = None
+        if record is not None:
             if required_scope and not record.has_scope(required_scope):
                 raise ContextAuthError(
                     f"Connected Context.dev OAuth token lacks required scope {required_scope!r} (granted: {record.scope!r})."
                 )
             return AuthMode.OAUTH, record.access_token
 
+        key = self._load_default_api_key()
+        if key:
+            return AuthMode.API_KEY, key
         if allow_keyless:
             return AuthMode.KEYLESS, None
         raise ContextAuthError(

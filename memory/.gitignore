@@ -5,6 +5,7 @@ __pycache__/
 .venv/
 venv/
 build/
+.wheel-*/
 dist/
 *.egg-info/
 .env

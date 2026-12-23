@@ -30,6 +30,15 @@ INJECTED_TAGS = ("system-reminder", "command-name", "command-message", "command-
 _INJECTED = re.compile(r"(\s*<(%s)(\s[^>]*)?>.*?</\2>)+\s*" % "|".join(INJECTED_TAGS), re.S)
 
 
+def json_or_text(value):
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except ValueError:
+            return value
+    return value
+
+
 def default_roots():
     return [Path.home() / ".claude" / "projects", Path.home() / ".codex" / "sessions"]
 

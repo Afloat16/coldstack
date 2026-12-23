@@ -13,44 +13,54 @@ import os
 import re
 import sqlite3
 import time
+import unicodedata
 from bisect import bisect_left
 from collections import Counter, defaultdict
-from functools import lru_cache
+from contextvars import ContextVar
+from functools import lru_cache, wraps
 from itertools import chain
+from types import SimpleNamespace
 
+from . import limits
 from .cartridge_spec import freshness
 from .disk_index import (
     STREAM_THRESHOLD,
     DiskIndex,
     IndexInvalid,
+    LazyNote,
     _canonical_rel_key,
     _publish_lock,
     build_disk_index_in_memory,
     build_disk_index_streaming,
     index_paths,
+    open_index,
+    open_sibling_index,
     resolve_index_dir,
+    update_disk_index,
 )
 from .grep_cmd import exact_literals, exact_pattern, is_constant
-from .hybrid import DenseIndex, maybe_load_encoder
 from .ingest import (
     Corpus,
     Refused,
     StaleNoteRead,
     decision_section,
+    meta_line,
     parse_answer,
     read_bytes,
     render_prompt,
     sentences,
 )
 from .redact import scrub
+from .hops import SURE, Finder
 
 STOP = frozenset("""a about an and are as at be been by can could current currently did do does for from had has have
 how i if in into is it its me my now of on or our s should so still t tell than that the their them there these they
 this to up us use was we were what when where which who why will with would you your""".split())
 MIN_COVERAGE = 0.5
-EXACT_SECONDS = 0.5
 HITS = 3
 BRIEF_NOTES = 8
+GRADED_POOL = 20
+_AUTO_PER_NOTE = object()
 MIN_QUOTE_WORDS = 12
 EXTRA_COVERAGE = 0.4
 SOURCE_WORDS = 4
@@ -59,10 +69,12 @@ NOTE_BLEND = 0.5
 RRF_K = 20
 RRF_BM25_WEIGHT = 1.15
 FUZZY_WEIGHT = 0.85
+NAME_WEIGHT = 2.0
 FEEDBACK_TERMS = 20
 FEEDBACK_WEIGHT = 0.7
 QUOTE_WORDS = 45
 SEMANTIC_LEAD = 1.0
+EXPLICIT_MONTH_BOOST = 3.0
 CHAIN_HOPS = 2
 QUESTION_WORDS = frozenset(
     "what where when who why how which does did do is are was were can could would should the a an in on at for "
@@ -81,7 +93,11 @@ _STAMP = re.compile(r"\b(?:19|20)\d\d[-/.]\d{1,2}[-/.]\d{1,2}\b|\b\d{1,2}:\d\d\b
 _TURN = re.compile(r"(.+?) · (?:(?:19|20)\d\d[-/.]\d{1,2}[-/.]\d{1,2}(?:[T ]\d{1,2}:\d\d(?::\d\d)?)?|\d{1,2}:\d\d)Z?$")
 _ENTRY_WORDS = set("""chat session conversation meeting standup journal daily diary log note notes call
 mon tue wed thu fri sat sun monday tuesday wednesday thursday friday saturday sunday""".split())
-_CHANGE = re.compile(r"\b(?:now|no longer|changed|switched|moved|instead|from now on|as of)\b", re.I)
+_CHANGE = re.compile(r"\b(?:now|no longer|changed|switched|moved|instead|from now on|as of|stopped|dropped|removed|"
+                     r"cancel(?:l?ed)?|retired)\b", re.I)
+_GONE = re.compile(r"\b(?:no longer|stopped|dropped|removed|cancel(?:l?ed)?|retired)\b", re.I)
+_EVERY = re.compile(r"\b(?:all|altogether|each|every|history|list|total)\b", re.I)
+_VERSION_LEAD = re.compile(r"\W*(?:old|new|legacy|updated|current|previous|latest|original|revised|v\d+)\b", re.I)
 _MONTH_NAMES = {
     "january": 1, "jan": 1, "february": 2, "feb": 2, "march": 3, "mar": 3,
     "april": 4, "apr": 4, "may": 5, "june": 6, "jun": 6, "july": 7, "jul": 7,
@@ -132,12 +148,266 @@ def _numbers(text):
     return values
 
 
+
+def maybe_load_encoder(model_dir=None, **kwargs):
+    if not (model_dir or os.environ.get("COLDMEMORY_HYBRID_MODEL", "").strip()):
+        return None
+    from .hybrid import maybe_load_encoder as load
+
+    return load(model_dir, **kwargs)
+
+
+_NAME = re.compile(r"\b[A-Z][\w&-]*(?: [A-Z][\w&-]*)+")
+_NOT_NAME = frozenset(("A", "An", "And", "Are", "Can", "Did", "Do", "Does", "For", "How", "In", "Is", "Of", "On",
+                       "Should", "The", "To", "Was", "Were", "What", "When", "Where", "Which", "Who", "Why", "Will"))
+
+
+def names_in(text):
+    """Capitalized names of two or more words, such as Acme Labs, without a leading question word or a trailing
+    acronym: the Acme Labs API names Acme Labs."""
+    found = []
+    for match in _NAME.findall(text):
+        words = match.split()
+        while words and words[0] in _NOT_NAME:
+            words.pop(0)
+        while len(words) > 2 and words[-1].isupper():
+            words.pop()
+        if len(words) >= 2:
+            found.append(" ".join(words))
+    return found
+
+
+def _asked_words(query):
+    """(lowercased names the question gives, whether a quote needs all of them): its names of two or more words, any
+    one of which will do, or else its one-word capitalized names, all of which a quote needs."""
+    names = [n.lower() for n in names_in(query)]
+    if names:
+        return names, False
+    return [w.lower() for w in _CAPITALIZED_WORD.findall(query) if w not in _NOT_NAME], True
+
+
+_WORD = re.compile(r"[\w&]+")
+_CAPITALIZED_WORD = re.compile(r"\b[A-Z][\w&-]*")
+_POSSESSIVE = re.compile(r"\b[A-Z][\w&-]*['’]s\b")
+
+
+def _swapped(first, second):
+    """True when one quote puts a different plain word between the same two words, as in Acme Labs standard plan
+    beside Acme Labs premium plan: the quotes then describe two things, not two versions of one."""
+    def slots(text, other):
+        values = set(terms(" ".join(claims(text))))
+        words = terms(text)
+        return {(x, z): y for x, y, z in zip(words, words[1:], words[2:])
+                if x in other and z in other and y not in other and y not in values}
+    a, b = slots(first, set(terms(second))), slots(second, set(terms(first)))
+    return any(a[key] != b[key] for key in a.keys() & b.keys())
+
+
+def keep_named(query, texts, seen=()):
+    """Which texts to keep when the query points at one of several named clients. A text names X Y when, on one
+    line, the pair is capitalized or sits in its first (title) line in matching case, X is always followed by Y in
+    that text, Y never follows another word in any text, and X never ends a line, as in Linden Freight beside Linden
+    Orchard or Laurel Hill Freight beside Laurel Hill Orchard, but not Lumen inlet beside Lumen outlet. A query naming
+    members, in any case, keeps only texts naming them; one naming none, such as Linden alone or a Linden Metals no
+    text mentions, drops every text naming the family. Seen texts, such as notes a newer one replaced, count as
+    evidence only and are never dropped. For an explicit two-word name with an exact hit, distinguish a prefix
+    from a longer name even when the first word stands alone in a heading."""
+    said = [word.lower() for word in _WORD.findall(query)]
+    strangers = [name.lower().split() for name in names_in(query)]
+    notes, ends, after = [], set(), {}
+    for text in [*texts, *seen]:
+        follows, named = {}, set()
+        for number, line in enumerate(text.split("\n")):
+            words = _WORD.findall(line)
+            if words:
+                ends.add(words[-1].lower())
+            for first, second in zip(words, words[1:]):
+                pair = (first.lower(), second.lower())
+                follows.setdefault(pair[0], set()).add(pair[1])
+                after.setdefault(pair[1], set()).add(pair[0])
+                if first[:1].isupper() == second[:1].isupper() and (number == 0 or first[:1].isupper()):
+                    named.add(pair)
+        notes.append((follows, named))
+    notes = notes[:len(texts)]
+    keep = [True] * len(texts)
+    explicit = {tuple(name) for name in strangers if len(name) == 2}
+    for head, tail in explicit:
+        if not any((head, tail) in named for _, named in notes):
+            continue
+        for number, (follows, named) in enumerate(notes):
+            if len(follows.get(head, ())) == 1:
+                other = next(iter(follows[head]))
+                if (head, other) in named - explicit and (other.startswith(tail) or tail.startswith(other)):
+                    keep[number] = False
+    for head in {word for word in said if terms(word) and not word.isdigit()}:
+        if head in ends:
+            continue
+        member = []
+        for follows, named in notes:
+            second = next(iter(follows[head])) if len(follows.get(head, ())) == 1 else None
+            member.append(second if (head, second) in named and after[second] == {head} else None)
+        members = set(filter(None, member))
+        if not members:
+            continue
+        asked = members.intersection(second for first, second in zip(said, said[1:]) if first == head)
+        stranger = any(first == head and second not in members and head not in after.get(second, ())
+                       for name in strangers for first, second in zip(name, name[1:]))
+        if not asked and len(members) < 2 and not stranger:
+            continue
+        for number, name in enumerate(member):
+            if name and name not in asked:
+                keep[number] = False
+    return keep
+
+
+_CAPITALIZED = re.compile(r"\b[A-Z][\w&-]*(?: [A-Z][\w&-]*)*")
+
+
+def _asked_names(text, query, wanted):
+    """(names, acronyms) in text that share a word with the question, each as a set of search terms. Days and months
+    are not names. One capitalized word that starts a sentence is a name only when the question capitalizes it too."""
+    names, acronyms = [], []
+    for match in _CAPITALIZED.finditer(text):
+        said = [w for w in match.group().split() if w.lower() not in _ENTRY_WORDS and w.lower() not in _MONTH_NAMES]
+        while said and said[0] in _NOT_NAME:
+            said.pop(0)
+        found = set(terms(" ".join(said)))
+        if not found & wanted:
+            continue
+        if len(said) == 1 and said[0].isupper():
+            acronyms.append(found)
+        elif len(said) > 1 or said[0] in query or text[:match.start()].rstrip()[-1:] not in ("", *".!?:-*>#"):
+            names.append(found)
+    return names, acronyms
+
+
+def same_topic(query, a, b, named=False):
+    """True when two statements can be two versions of one answer to query: they share a name the question uses and
+    one more of its words, or two of its words when neither has such a name and they do not name two other things.
+    Halden Labs and Halden Foods are two names. With named set, a shared name is required."""
+    wanted = set(terms(query))
+    (names_a, short_a), (names_b, short_b) = _asked_names(a, query, wanted), _asked_names(b, query, wanted)
+    pairs = (names_a, names_b) if names_a or names_b else (short_a, short_b)
+    if any(pairs) and not any(x <= y or y <= x for x in pairs[0] for y in pairs[1]):
+        return False
+    others = set(names_in(a)), set(names_in(b))
+    if not (names_a or names_b) and (named and not any(pairs) or all(others) and not others[0] & others[1]):
+        return False
+    shared = wanted.intersection(terms(a), terms(b)) - set().union(*names_a, *names_b)
+    return len(shared) >= (1 if any(pairs) else 2)
+
+
+_THING = r"(?:(?i:the|its|our|their|a|an) )?(?P<up>[A-Za-z][\w-]*(?: [A-Za-z][\w-]*){0,3}?)"
+_OWNER = r"(?: (?:for|of) (?P<subject>[A-Z][\w&-]*(?: [A-Z][\w&-]*)*))?"
+_BEING = r"(?: (?i:being|is|was|are|stays|remains) (?P<value>[^,.;!?]+?))?(?=[,.;!?]|$| (?i:and|so|which|we|to)\b)"
+_DEPENDS = [re.compile(p) for p in (
+    rf"\b(?i:if|when|whenever|once|should) {_THING}{_OWNER} (?i:changes?|is changed|moves|is replaced)\b",
+    rf"\b(?i:because|since|as|given that|provided that) {_THING}{_OWNER} (?i:is|was|are|stays|remains) "
+    r"(?P<value>[^,.;!?]+)",
+    rf"\b(?i:depends? on|based on|relies on|rely on|requires?|tied to) {_THING}{_OWNER}{_BEING}",
+    r"\b(?i:uses?) (?P<up>(?P<value>[A-Z][\w-]*(?: [A-Z][\w-]*)*)) (?i:for)\b")]
+
+
+def dependencies(text):
+    """(upstream attribute, owner name or "", value it was assumed to have or "") for every statement in text that a
+    claim depends on: "if the region changes", "picked because the database is X", "depends on the lead being Y",
+    "based on the plan", "requires the VPN", "uses Postgres for billing"."""
+    found = []
+    for pattern in _DEPENDS:
+        for match in pattern.finditer(text):
+            up = match["up"].strip()
+            if terms(up):
+                found.append((up, (match.groupdict().get("subject") or "").strip(),
+                              (match.groupdict().get("value") or "").strip()))
+    return list(dict.fromkeys(found))
+
+
+_MOVED = re.compile(r"\bfrom\b.+\bto\b|\btook over\b", re.I)
+
+
+def upstream_changed(value, older, newest, owners=()):
+    """True when the newest statement about an upstream attribute no longer gives the value a claim assumed: `value`
+    when the claim named it, else the value `older` stated; with neither, only change wording counts."""
+    def said(text):
+        return {w.strip(".,;:!?()[]\"'*_`").lower() for w in text.split()}
+
+    named, moved = set().union(*map(said, owners)), bool(_CHANGE.search(newest) or _MOVED.search(newest))
+    now = claims(newest) - named
+    if value:
+        return not said(value) <= said(newest) or moved and bool(now - said(value))
+    if older:
+        return bool(now - said(older))
+    return moved
+
+
+_answer = ContextVar("answer", default=None)
+
+
+def answer_time(fn):
+    """One safety deadline and one notice for the whole answer, including ranking across scopes."""
+    @wraps(fn)
+    def run(*args, **kwargs):
+        if _answer.get() is not None:
+            return fn(*args, **kwargs)
+        call = SimpleNamespace(end=time.monotonic() + limits.SAFETY_SECONDS, late=False)
+        token = _answer.set(call)
+        try:
+            text = fn(*args, **kwargs)
+            return limits.noted(text) if call.late else text
+        finally:
+            _answer.reset(token)
+    return run
+
+
 class Changing(RuntimeError):
     """Cited files kept changing while the answer was being built."""
 
 
+_CJK = ("\u2e80-\u2fdf\u3040-\u30ff\u3100-\u312f\u3190-\u31ff\u3400-\u4dbf\u4e00-\u9fff"
+        "\ua960-\ua97f\uac00-\ud7af\uf900-\ufaff")
+_MARK = rf"[^\x00-\x7f\W_{_CJK}]|[\u0300-\u036f]"
+_FOLD_WORD = re.compile(rf"(?:[^\W_{_CJK}]|[\u0300-\u036f])+")
+_UNICODE_WORDS = re.compile(rf"([{_CJK}]+)|[^\W_{_CJK}]+")
+_CJK_CHAR = re.compile(rf"[{_CJK}]")
+_EMOJI_CHAR = re.compile("[\u2600-\u27bf\u2b00-\u2bff\U0001f000-\U0001faff]")
+_UMLAUT = re.compile(r"([aou])e")
+_MARKED = re.compile(_MARK)
+_PLAIN_WORDS = re.compile(r"[^\W_]+")
+
+
+def _unmark(match):
+    if match[0].isascii():
+        return match[0]
+    return "".join(c for c in unicodedata.normalize("NFKD", match[0]) if not unicodedata.combining(c)).replace("ı", "i").replace("ß", "ss")
+
+
+def fold(text):
+    """Lowercase text with accents dropped from non-CJK words, so "Decisão" reads as "decisao"."""
+    lower = text.lower()
+    if lower.isascii():
+        return lower
+    if not unicodedata.is_normalized("NFC", lower):
+        lower = unicodedata.normalize("NFC", lower)
+    return _FOLD_WORD.sub(_unmark, lower) if _MARKED.search(lower) else lower
+
+
 def terms(text):
-    return [_stem(word) for word in re.findall(r"[a-z0-9]+", text.lower()) if word not in STOP]
+    """Stemmed search terms. A run of Chinese, Japanese or Korean characters gives each character and each pair; an
+    emoji is a term of its own."""
+    lower = text.lower()
+    if lower.isascii():
+        return [_stem(word) for word in re.findall(r"[a-z0-9]+", lower) if word not in STOP]
+    folded = fold(lower)
+    if not _CJK_CHAR.search(folded):
+        return [_stem(word) for word in _PLAIN_WORDS.findall(folded) if word not in STOP] + _EMOJI_CHAR.findall(folded)
+    found = []
+    for match in _UNICODE_WORDS.finditer(folded):
+        run = match[1]
+        if run:
+            found += [*run, *(run[i:i + 2] for i in range(len(run) - 1))]
+        elif match[0] not in STOP:
+            found.append(_stem(match[0]))
+    return found + _EMOJI_CHAR.findall(folded)
 
 
 @lru_cache(maxsize=1 << 13)
@@ -160,6 +430,13 @@ def _stem(word):
     if word.endswith("ll") and len(word) > 3:
         word = word[:-1]
     return word[:-1] if len(word) >= 4 and word.endswith("e") and not word.endswith("ee") else word
+
+
+_OPERATORS = frozenset(_stem(w) for w in """all any every each total sum add list many much number count amount long
+time times day days week weeks month months year years hour hours minute minutes later earlier recent recently newest
+oldest first last before after between since until ago pass passed happen happened came come remind file""".split()
+                       + list(_MONTH_NAMES))
+_MONTH_TERMS = {_stem(name): number for name, number in _MONTH_NAMES.items()}
 
 
 def _damerau_dist(a, b, max_dist=2):
@@ -288,7 +565,7 @@ def _temporal_multiplier_ord(d_ord, hint, min_ord=None, max_ord=None):
     dt = datetime.date.fromordinal(d_ord)
     mult = 1.0
     if (dt.year, dt.month) in hint["month_years"]:
-        mult = max(mult, 1.30)
+        mult = max(mult, EXPLICIT_MONTH_BOOST)
     else:
         if dt.year in hint["years"]:
             mult = max(mult, 1.15)
@@ -312,7 +589,7 @@ def _temporal_multiplier(note_date_str, hint, min_ord=None, max_ord=None):
         return 1.0
     mult = 1.0
     if (dt.year, dt.month) in hint["month_years"]:
-        mult = max(mult, 1.30)
+        mult = max(mult, EXPLICIT_MONTH_BOOST)
     else:
         if dt.year in hint["years"]:
             mult = max(mult, 1.15)
@@ -331,6 +608,26 @@ def flat(text):
     return " ".join(text.split())
 
 
+def _quote_lines(parts, quote):
+    """First and last index of the shortest run of lines (each flattened, none empty) whose joined words still hold
+    quote, dropping from the front first: one pass, so a huge paragraph is not joined again for every line."""
+    text = " ".join(parts)
+    first, last = 0, len(parts) - 1
+    at = text.rfind(quote)
+    if at < 0:
+        return first, last
+    offset = 0
+    while first < last and offset + len(parts[first]) + 1 <= at:
+        offset += len(parts[first]) + 1
+        first += 1
+    need = text.find(quote, offset) + len(quote)
+    stop, end = offset + len(parts[first]), first
+    while end < last and stop < need:
+        end += 1
+        stop += len(parts[end]) + 1
+    return first, end
+
+
 def claims(text):
     """Numbers, number words and names in text: the parts two notes on one topic can disagree about."""
     found, words = set(), text.split()
@@ -340,6 +637,15 @@ def claims(text):
         if any(c.isdigit() for c in bare) or bare.lower() in _NUMBER_WORDS or (bare[:1].isupper() and not starts):
             found.add(bare.lower())
     return found
+
+
+def newer_answer(query, newer, older, named=False):
+    """True when the newer of two dated statements gives a different answer to query, or withdraws the older one, so the
+    older one is not current. A question answers nothing, and a question about a total or a list needs every statement."""
+    gone = bool(_GONE.search(newer)) and not _GONE.search(older)
+    return ("?" not in newer and not _EVERY.search(query) and (claims(newer) != claims(older) or gone)
+            and bool(claims(newer) - claims(query) or _CHANGE.search(newer))
+            and same_topic(query, newer, older, named))
 
 
 class MockBackend:
@@ -413,15 +719,16 @@ def make_backend(name, bundle, url=None):
 
 
 class Hit:
-    __slots__ = ("key", "section", "score", "coverage", "replaces", "meaning_only")
+    __slots__ = ("key", "section", "score", "coverage", "replaces", "meaning_only", "about")
 
-    def __init__(self, key, section, score, coverage, replaces="", meaning_only=False):
+    def __init__(self, key, section, score, coverage, replaces="", meaning_only=False, about=""):
         self.key = key
         self.section = section
         self.score = score
         self.coverage = coverage
         self.replaces = replaces
         self.meaning_only = meaning_only
+        self.about = about
 
     def __eq__(self, other):
         if type(self) is not type(other):
@@ -440,13 +747,8 @@ def _temporal_cap(hint):
     """Exact upper bound on `_temporal_multiplier(..., hint)` for Block-Max WAND pruning."""
     if not hint:
         return 1.0
-    base = 1.0
-    if hint["windows"]:
-        base = 1.35
-    elif hint["month_years"]:
-        base = 1.30
-    elif hint["years"] or hint["months"]:
-        base = 1.15
+    base = max(1.0, 1.35 if hint["windows"] else 1.0, EXPLICIT_MONTH_BOOST if hint["month_years"] else 1.0,
+               1.15 if hint["years"] or hint["months"] else 1.0)
     if hint["recency"]:
         base *= 1.04
     return base
@@ -463,17 +765,47 @@ def _speaker(heading):
     return turn[1] if turn else _turn_role(heading)
 
 
-def _user_turns(note):
-    """The text of a chat transcript's user turns, with any headings nested inside them; empty for other notes."""
-    roles = [_turn_role(heading) for _, heading, _ in note.sections]
-    if "user" not in roles or "assistant" not in roles:
+_ASK_ROLES = frozenset("user human question q prompt".split())
+_REPLY_ROLES = frozenset("assistant answer a ai response reply claude bot model agent".split())
+
+
+def _role_word(heading):
+    """The first word of a turn heading such as "User", "Q: ..." or "assistant · 2026-05-08", lowercased."""
+    word = re.match(r"[*_\s]*([^\W_]+)", heading)
+    return word[1].lower() if word else ""
+
+
+def _reply_after(note, section):
+    """The reply turn that answers a matched user or question turn, else None."""
+    if _role_word(section[1]) not in _ASK_ROLES:
+        return None
+    after = next((later for later in note.sections if later[0] >= section[2]), None)
+    return after if after is not None and _role_word(after[1]) in _REPLY_ROLES else None
+
+
+def _user_turn(note, section):
+    """Text of the matching user turn, including nested headings. Other turns do not describe this query."""
+    sections = note.sections
+    roles = [_turn_role(heading) for _, heading, _ in sections]
+    if "assistant" not in roles:
         return ""
-    lines, role, kept = note.lines, None, []
-    for (begin, _, end), turn in zip(note.sections, roles):
-        role = turn or role
-        if role == "user":
-            kept += lines[begin:end]
-    return "\n".join(kept)
+    pos = bisect_left(sections, section)
+    if pos == len(sections) or sections[pos] != section:
+        return ""
+    while pos > 0 and roles[pos] is None:
+        pos -= 1
+    if roles[pos] != "user":
+        return ""
+    end = next((sections[i][0] for i in range(pos + 1, len(roles)) if roles[i]), sections[-1][2])
+    return "\n".join(note.lines[sections[pos][0]:end])
+
+
+def _title_only(note, section):
+    begin, heading, end = section
+    if heading != note.title:
+        return False
+    lines = note.lines
+    return lines[begin].startswith("#") and not any(line.strip() for line in lines[begin + 1:end])
 
 
 def _lead(note):
@@ -495,14 +827,20 @@ def _final(replaced, key):
 
 
 class Engine:
-    def __init__(self, bundle, backend=None, *, encoder=None, reranker=None, vector_cache=None):
+    def __init__(self, bundle, backend=None, *, encoder=None, reranker=None, vector_cache=None, grader=None):
+        """grader(query, passages) returns one relevance grade from 0 to 3 per passage, all judged in one call."""
         self.bundle, self.backend = bundle, backend
+        self.grader = grader
+        if grader is None and os.environ.get("COLDMEMORY_RERANK_COMMAND"):
+            from .rerank import from_env
+            self.grader = from_env()
+        self.replacements, self.walked = {}, False
         self.postings = self.memo = self.quoted = None
         self.dense = self.reranker = self._rerank_memo = None
         self._hybrid = (encoder, reranker, vector_cache)
         self._disk_index = None
         self._last_corpus_gen = -1
-        disk_idx = self._probe_existing_disk_index()
+        disk_idx = open_index(bundle)
         pinned = bundle.graph if bundle.manifest["version"] == 2 else None
         load_cache = False if disk_idx is not None else "lazy"
         self.corpus = Corpus(bundle.sources, pinned, load_cache=load_cache, untracked=bundle.graph)
@@ -520,21 +858,6 @@ class Engine:
                 self.bundle.graph.detach_disk_index(self._disk_index)
             self._disk_index.close()
             self._disk_index = None
-
-    def _probe_existing_disk_index(self):
-        """Open an existing valid on-disk index if present, without eagerly building."""
-        try:
-            folder, is_temp = resolve_index_dir(self.bundle)
-            if is_temp:
-                import shutil
-                shutil.rmtree(folder, ignore_errors=True)
-                return None
-            sql_path, bin_path = index_paths(folder, self.bundle)
-            if not (sql_path.exists() or sql_path.is_symlink()) or not (bin_path.exists() or bin_path.is_symlink()):
-                return None
-            return DiskIndex.open(sql_path, bin_path, self.bundle)
-        except (FileNotFoundError, IndexInvalid, Refused, OSError):
-            return None
 
     def _attach_opened_disk_index(self, disk_idx):
         """Attach an opened DiskIndex to graph and corpus without setting `self.postings`."""
@@ -604,6 +927,8 @@ class Engine:
         resolved_encoder = encoder if encoder is not None else maybe_load_encoder()
         if resolved_encoder is None:
             return
+        from .hybrid import DenseIndex
+
         cache_dir = vector_cache or os.environ.get("COLDMEMORY_VECTOR_CACHE") or None
         rerank_path = os.environ.get("COLDMEMORY_RERANK_MODEL", "").strip()
         self.reranker = reranker if reranker is not None else maybe_load_encoder(rerank_path) if rerank_path else None
@@ -611,11 +936,17 @@ class Engine:
 
     def refresh(self):
         """Index again only when a live note has bytes the index has not seen. A removed note just stops matching;
-        its sections keep counting in term weights and section lengths until the next full index."""
+        its sections keep counting in term weights and section lengths until the next full index. `walked` set means
+        the same question just walked the folders, so the next call uses that walk once."""
+        if self.walked:
+            self.walked = False
+            return
         if self._hybrid is not None:
             self._load_hybrid(*self._hybrid)
             self._hybrid = None
-        if (
+        if self._disk_index is None and self.corpus.walked is None and self._index_changes():
+            pass
+        elif (
             self._disk_index is None
             and self.corpus.walked is None
             and self.bundle.manifest.get("counts", {}).get("notes", 0) >= STREAM_THRESHOLD
@@ -635,6 +966,41 @@ class Engine:
                 self._last_corpus_gen = self.corpus._generation
         if self.dense is not None:
             self.dense.sync(self.corpus)
+
+    def _index_changes(self, corpus=None):
+        """Index only what changed since the attached index or, for a new revision, since its sibling's index.
+        `corpus` is a just refreshed Corpus of the same sources, if the caller has one.
+        False when there is nothing to start from or the update failed; a full build must follow then."""
+        if self.bundle.manifest["version"] != 1:
+            return False
+        base = self._disk_index or open_sibling_index(self.bundle)
+        if base is None:
+            return False
+        new_idx = None
+        try:
+            if corpus is None:
+                corpus = Corpus(self.corpus.sources, load_cache=False, untracked=self.corpus.untracked)
+                corpus.parsed = base.carried_notes()
+                corpus.parsed |= {k: copy.copy(n) for k, n in self.corpus._overrides.items()}
+                corpus.gone = dict(self.corpus.gone)
+                corpus.refresh()
+            folder, is_temp = resolve_index_dir(self.bundle)
+            if is_temp:
+                os.rmdir(folder)
+                return False
+            paths = index_paths(folder, self.bundle)
+            if sum(not isinstance(note, LazyNote) for note in corpus.notes.values()) < STREAM_THRESHOLD and (
+                    update_disk_index(*paths, self.bundle, corpus, base, _parse_iso_date, NOTE_BLEND)):
+                new_idx = DiskIndex.open(*paths, self.bundle)
+        except Exception:
+            return False
+        finally:
+            if base is not self._disk_index:
+                base.close()
+        if new_idx is None:
+            return False
+        self._install_disk_index(new_idx, corpus.walked, corpus.skipped)
+        return True
 
     def _build_disk_index(self, *, streaming=False, corpus=None):
         """Build a new verified DiskIndex pair atomically, falling back to a private temp dir if needed."""
@@ -673,6 +1039,8 @@ class Engine:
                 raise
 
     def _index(self, *, streaming=False):
+        if self._disk_index is not None and self._index_changes():
+            return
         use_streaming = streaming or len(self.corpus.notes) >= STREAM_THRESHOLD
         build_corpus = self.corpus
         if not use_streaming and self.corpus._disk_index is not None:
@@ -696,14 +1064,17 @@ class Engine:
             build_corpus = temp_corpus
 
         new_idx, skipped = self._build_disk_index(streaming=use_streaming, corpus=build_corpus)
-        old = self._disk_index
-        self._disk_index = new_idx
-        if hasattr(self.bundle.graph, "attach_disk_index"):
-            self.bundle.graph.attach_disk_index(new_idx)
         if use_streaming:
             walked = time.monotonic() - max(0.0, time.time() - new_idx.walked_at)
         else:
             walked = self.corpus.walked
+        self._install_disk_index(new_idx, walked, skipped)
+
+    def _install_disk_index(self, new_idx, walked, skipped):
+        old = self._disk_index
+        self._disk_index = new_idx
+        if hasattr(self.bundle.graph, "attach_disk_index"):
+            self.bundle.graph.attach_disk_index(new_idx)
         self.corpus.attach_disk_index(new_idx, walked=walked, walked_wall=new_idx.walked_at, skipped=skipped)
         self._bind_disk_index()
         if old is not None:
@@ -714,6 +1085,19 @@ class Engine:
     def _idf(self, term):
         found = self._disk_index.term_df(term)
         return math.log(1 + (self._disk_index.n_docs - found + 0.5) / (found + 0.5))
+
+    def _ceiling_slack(self, term):
+        """(scale, extra) such that scale * share + extra is an upper bound for a stored ceiling share today.
+
+        A share is section + NOTE_BLEND * ratio * note, each part count * 2.2 / (count + length norm), so below 2.2.
+        Since the share was stored, a part grew at most as much as its average length did, and the ratio moved with
+        the document counts. After a full build this is exactly (1.0, 0.0)."""
+        idx = self._disk_index
+        row = idx.term_row(term)
+        scale = max(1.0, idx.average / idx.ceil_average)
+        note_scale = max(1.0, idx.avg_note / idx.ceil_avg_note)
+        ratio = self._note_idf(term) / (self._idf(term) or 1.0)
+        return scale, NOTE_BLEND * 2.2 * max(0.0, note_scale * ratio - scale * row[7])
 
     def _in_note(self, term, number):
         row = self._disk_index.term_row(term)
@@ -746,8 +1130,9 @@ class Engine:
                     best = (rank_key, cand)
         return best[1] if best else None
 
-    def _expand_query(self, wanted):
-        """Return (present_terms, weights, fuzzy_map) including OOV typo fallback."""
+    def _expand_query(self, wanted, query=""):
+        """Return (present_terms, weights, fuzzy_map) including OOV typo fallback. Words of a name the query
+        capitalizes, such as Gannet Logistics, weigh NAME_WEIGHT times more than generic words."""
         present = []
         weights = []
         seen = set()
@@ -763,12 +1148,16 @@ class Engine:
                 weights.append(math.log(1 + (n_docs - df + 0.5) / (df + 0.5)))
                 seen.add(term)
             else:
-                matched = self._fuzzy_match(term)
+                plain = _UMLAUT.sub(r"\1", term)
+                row = self._disk_index.term_row(plain) if plain != term else None
+                matched = plain if row is not None and row[0] > 0 else self._fuzzy_match(term)
                 if matched and matched not in seen and matched not in wanted:
                     present.append(matched)
                     weights.append(self._idf(matched) * FUZZY_WEIGHT)
                     seen.add(matched)
                     fuzzy_map[term] = matched
+        named = {term for name in names_in(query) for term in terms(name)}
+        weights = [weight * NAME_WEIGHT if term in named else weight for term, weight in zip(present, weights)]
         return present, weights, fuzzy_map
 
     def _note_bonus(self, number, present, weights):
@@ -793,7 +1182,7 @@ class Engine:
                 bonus += NOTE_BLEND * weight * ratio * count * 2.2 / (count + note_norm)
         return bonus
 
-    def _section_scores(self, key, present, weights):
+    def _section_scores(self, key, present, weights, shared=None):
         """Return dict {doc_idx: section_bm25_score} for all matching sections of note `key`."""
         idx_obj = self._disk_index
         span, scores, norm = idx_obj.spans[key], {}, idx_obj.norm
@@ -802,11 +1191,14 @@ class Engine:
             if row is None or row[0] == 0:
                 continue
             docs, counts = idx_obj._uint32_pair(row[1], row[0])
+            common = shared.get(term, 0) if shared else 0
             low = bisect_left(docs, span.start)
             high = bisect_left(docs, span.stop, low)
             for pos in range(low, high):
                 doc = docs[pos]
-                count = counts[pos]
+                count = counts[pos] - common
+                if count <= 0:
+                    continue
                 scores[doc] = scores.get(doc, 0.0) + weight * count * 2.2 / (count + norm[doc])
         return scores
 
@@ -831,14 +1223,15 @@ class Engine:
         for term, weight in zip(present, weights):
             cb = idx_obj.ceiling_blocks(term)
             if cb is not None:
-                term_blocks.append((len(cb[0]), weight, cb[0], cb[1]))
+                scale, extra = self._ceiling_slack(term)
+                term_blocks.append((len(cb[0]), weight * scale, weight * extra, cb[0], cb[1]))
         term_blocks.sort(key=lambda item: -item[0])
-        for _, weight, numbers, shares in term_blocks:
+        for _, weight, extra, numbers, shares in term_blocks:
             if not ceiling:
-                ceiling = {n: weight * s for n, s in zip(numbers, shares)}
+                ceiling = {n: weight * s + extra for n, s in zip(numbers, shares)}
                 continue
             for number, share in zip(numbers, shares):
-                ceiling[number] = ceiling.get(number, 0.0) + weight * share
+                ceiling[number] = ceiling.get(number, 0.0) + weight * share + extra
         if exclude_nids:
             for nid in exclude_nids:
                 ceiling.pop(nid, None)
@@ -940,10 +1333,12 @@ class Engine:
         pos_arr = [0] * n_terms
         s_cur = [0] * n_terms
         cnt_arr = [t[4] for t in term_infos]
-        w_arr = [t[1] for t in term_infos]
+        slack = [self._ceiling_slack(t[0]) for t in term_infos]
+        w_arr = [t[1] * scale for t, (scale, _) in zip(term_infos, slack)]
+        x_arr = [t[1] * extra for t, (_, extra) in zip(term_infos, slack)]
         nid_arrs = [t[2] for t in term_infos]
         share_arrs = [t[3] for t in term_infos]
-        cur_val = [w_arr[i] * share_arrs[i][0] for i in range(n_terms)]
+        cur_val = [w_arr[i] * share_arrs[i][0] + x_arr[i] for i in range(n_terms)]
         u_unseen = sum(cur_val)
 
         def evaluate(nid, src_i, src_val, max_all_ub):
@@ -1176,7 +1571,7 @@ class Engine:
                                             hi = mid
                                         else:
                                             lo = mid + 1
-                                    next_lower_val = w_arr[i] * sh_i[lo]
+                                    next_lower_val = w_arr[i] * sh_i[lo] + x_arr[i]
                                 if (u_unseen - cur_val[i] + next_lower_val) * mult_cap * eps < threshold:
                                     done_plateau = True
                                     break
@@ -1204,7 +1599,7 @@ class Engine:
             nxt = p + 1
             pos_arr[best_i] = nxt
             exhausted = nxt >= cnt_arr[best_i]
-            new_v = 0.0 if exhausted else w_arr[best_i] * share_arrs[best_i][nxt]
+            new_v = 0.0 if exhausted else w_arr[best_i] * share_arrs[best_i][nxt] + x_arr[best_i]
             u_unseen += new_v - val
             cur_val[best_i] = new_v
             if u_unseen < 0.0:
@@ -1224,14 +1619,15 @@ class Engine:
             yield from self._ranked_full(present, weights, temporal_hint, exclude_nids=yielded)
 
     def _feedback_ranked(self, present, weights, temporal_hint=None, *, top_hint=None):
-        """When the top note is a chat transcript, rank again with the most distinctive words of its user turns added,
+        """When the top note is a chat transcript, rank again with the most distinctive words of the matched user turn added,
         so other sessions about the same people, places and things can rank without sharing a word with the query.
         Returns the ranking and the terms and weights it used."""
         ranked = self._ranked(present, weights, temporal_hint, top_hint=top_hint)
         first = next(ranked, None)
         if first is None:
             return ranked, present, weights
-        counts = Counter(terms(_user_turns(self.corpus.notes[first[2]])))
+        section = self._disk_index.get_doc_section(first[1])
+        counts = Counter(terms(_user_turn(self.corpus.notes[first[2]], section)))
         asked = set(present)
         candidates = [term for term in counts if term not in asked and len(term) > 2 and not term.isdigit()]
         note_df = {term: row[2] for term, row in self._disk_index.batch_term_rows(candidates).items()}
@@ -1246,12 +1642,14 @@ class Engine:
         weights = weights + [FEEDBACK_WEIGHT * share / peak * self._idf(term) for term, share in extra]
         return self._ranked(present, weights, temporal_hint, top_hint=top_hint), present, weights
 
-    def search(self, query, limit, *, per_note=1, reference_date=None):
-        """Return (hits, stale keys). A stale note gives its place to its current replacement."""
+    def search(self, query, limit, *, per_note=_AUTO_PER_NOTE, reference_date=None):
+        """Rank distinct sections, favoring coverage across notes. An integer caps each note; None removes the cap."""
         memo_key = (query, limit, per_note, reference_date)
         if self.memo is None or self.memo[0] != memo_key:
             self.memo = memo_key, self._search(query, limit, per_note=per_note, reference_date=reference_date)
         hits, stale = self.memo[1]
+        if (call := _answer.get()) and call.late:
+            self.memo = None
         return list(hits), list(stale)
 
     def _lexical_candidates(self, present, weights, pool, per_note, temporal_hint):
@@ -1287,12 +1685,50 @@ class Engine:
         sec_items.sort(key=lambda item: -item[0])
         return sec_items[:pool]
 
-    def _search(self, query, limit, *, per_note=1, reference_date=None):
+    def _more_sections(self, hits, present, weights, limit, temporal_hint):
+        """Only the first section gets credit for note-wide matches. Rank additional sections on their own text."""
+        candidates = list(hits)
+        for hit in hits:
+            if hit.replaces or hit.meaning_only or not hit.coverage:
+                continue
+            note = self.corpus.notes[hit.key]
+            if note.stale or len(self.spans[hit.key]) < 2 or _title_only(note, hit.section):
+                continue
+            shared = Counter(terms(f"{note.title} " * 2 + " ".join([*note.aliases, *note.tags])))
+            scores = self._section_scores(hit.key, present, weights, shared)
+            if not scores:
+                continue
+            best = max(scores.values())
+            if self.dense is None:
+                scale = self._disk_index.path_tiers().get(self.key_index[hit.key], 1.0)
+                if temporal_hint:
+                    scale *= _temporal_multiplier(note.date, temporal_hint, self._min_date_ord, self._max_date_ord)
+            else:
+                if not any(self._disk_index.get_doc_section(doc) == hit.section for doc in scores):
+                    continue
+                scale = hit.score / (2 * best)
+            for doc in heapq.nlargest(limit, scores, key=scores.get):
+                if scores[doc] < best / 2:
+                    break
+                section = self._disk_index.get_doc_section(doc)
+                if section != hit.section and not _title_only(note, section):
+                    candidates.append(Hit(hit.key, section, min(hit.score, scores[doc] * scale), hit.coverage))
+        return sorted(candidates, key=lambda h: -h.score)[:limit]
+
+    def _search(self, query, limit, *, per_note=_AUTO_PER_NOTE, reference_date=None):
+        if limit < 1 or (isinstance(per_note, int) and per_note <= 0):
+            return [], []
+        adaptive = per_note is _AUTO_PER_NOTE
+        if adaptive:
+            per_note = 1
         wanted = set(terms(query))
-        present, weights, fuzzy_map = self._expand_query(wanted)
+        present, weights, fuzzy_map = self._expand_query(wanted, query)
         total = sum(map(self._idf, sorted(wanted))) or 1.0
         ref_date = reference_date or self._max_date_str
         temporal_hint = parse_temporal_hint(query, ref_date)
+        dated = {t: (_MONTH_TERMS.get(t), int(t) if t.isdigit() else None) for t in wanted
+                 if temporal_hint and (_MONTH_TERMS.get(t) in temporal_hint["months"]
+                                       or t.isdigit() and int(t) in temporal_hint["years"])}
         notes = self.corpus.notes
         dense_sec = {}
 
@@ -1446,6 +1882,9 @@ class Engine:
                 continue
             number = self.key_index[key]
             matched = {term for term in wanted if self._in_note(fuzzy_map.get(term, term), number)}
+            if dated and (day := _parse_iso_date(notes[key].date)):
+                matched |= {t for t, (month, year) in dated.items()
+                            if day.year == year or day.month == month and len(notes[key].date) >= 7}
             lex_cov = sum(map(self._idf, sorted(matched))) / total if wanted else 0.0
             slot = key if per_note == 1 else (key, matched_section)
             raw_sim = dense_scores.get(slot, 0.0)
@@ -1471,10 +1910,29 @@ class Engine:
                 seen_counts[target] = seen_counts.get(target, 0) + 1
                 hits.append(Hit(target, section, score, coverage, key if target != key else "",
                                 not matched and sem_cov > 0))
+        if adaptive and limit > 1:
+            hits = self._more_sections(hits[:limit], present, weights, limit, temporal_hint)
         hits = self._exact_fallback(query, hits[:limit], limit)
         if self._disk_index is not None:
             self._disk_index.trim_mmap()
         return hits, stale
+
+    def _with_replies(self, hits, limit, per_note):
+        """Include an adjacent reply once when the note has room within its allowance."""
+        notes, out = self.corpus.notes, []
+        allowance = 2 if per_note is _AUTO_PER_NOTE else per_note
+        counts = Counter(h.key for h in hits[:limit])
+        paired = {key for key, count in counts.items() if allowance is not None and count >= allowance}
+        shown = {(hit.key, hit.section) for hit in hits}
+        for hit in hits:
+            out.append(hit)
+            if hit.key in paired:
+                continue
+            after = _reply_after(notes[hit.key], hit.section)
+            if after is not None and (hit.key, after) not in shown:
+                paired.add(hit.key)
+                out.append(Hit(hit.key, after, hit.score, hit.coverage, hit.replaces, hit.meaning_only))
+        return out[:limit]
 
     def _exact_fallback(self, query, hits, limit):
         """When the query names an exact code-like literal that no hit holds, put current notes that hold it first,
@@ -1494,10 +1952,13 @@ class Engine:
 
         if any(line_with(hit.key) is not None for hit in hits):
             return hits
-        found, deadline = [], time.monotonic() + EXACT_SECONDS
+        found, call = [], _answer.get()
         top = max((hit.score for hit in hits), default=0.0)
         for key in list(notes):
-            if len(found) >= limit or time.monotonic() > deadline:
+            if len(found) >= limit:
+                break
+            if call and time.monotonic() >= call.end:
+                call.late = True
                 break
             note = notes[key]
             if note.stale or not note.sections or not self.corpus.has(key):
@@ -1544,8 +2005,8 @@ class Engine:
     def _quote(self, key, section, query, limit, *, reply=True):
         """Return (first line, last line, text) for the most relevant block in the section.
 
-        Terms the section heading already shows count only to break ties. Quotes are kept for one query
-        until the notes change."""
+        Terms from the heading break ties unless the query names a list. Quotes are kept for one query until
+        the notes change."""
         notes = self.corpus.notes
         if self.quoted is None or self.quoted[0] != query or self.quoted[1] is not notes:
             self.quoted = query, notes, {}
@@ -1565,26 +2026,38 @@ class Engine:
         for number in range(begin, end):
             line = note_lines[number]
             if not line.strip() or (number == begin and line.startswith("#")):
-                blocks, block = blocks + [block], []
+                blocks.append(block)
+                block = []
             elif _UNIT.match(line):
-                blocks, block = blocks + [block], [number]
+                blocks.append(block)
+                block = [number]
             else:
                 block.append(number)
         blocks = [b for b in [*blocks, block] if b] or [[begin]]
 
+        named_list = (len(wanted & shown) >= 2 and not _UNIT.match(note_lines[blocks[0][0]])
+                      and sum(bool(_UNIT.match(note_lines[b[0]])) for b in blocks[1:]) >= 2)
+
         def relevance(text):
-            lower = text.lower()
+            lower = fold(text)
             found = wanted & set(terms(text)) if any(word in lower for word in wanted) else set()
-            return sum(map(self._idf, sorted(found - shown))), sum(map(self._idf, sorted(found)))
+            other = sum(map(self._idf, sorted(found - shown)))
+            total = sum(map(self._idf, sorted(found)))
+            return (total, other) if named_list else (other, total)
 
         def text_of(numbers):
             return flat("\n".join(note_lines[n] for n in numbers))
 
+        headers = {}
+
         def with_header(numbers):
-            header = self._header(note, numbers[0], lines=note_lines)
+            first, above = numbers[0], headers.get(numbers[0] - 1)
+            header = headers[first] = (above if above is not None and note_lines[first].lstrip().startswith("|")
+                                       else self._header(note, first, lines=note_lines))
             return text_of(numbers) if header is None else f"{note_lines[header]} {text_of(numbers)}"
 
-        chosen = max(blocks, key=lambda b: relevance(with_header(b)))
+        chosen = max(blocks, key=lambda b: (not (len(b) == 1 and meta_line(note_lines[b[0]])),
+                                            relevance(with_header(b))))
         quote = text_of(chosen)
         if len(quote.split()) > limit:
             parts = sentences("\n".join(note_lines[n] for n in chosen))
@@ -1594,13 +2067,12 @@ class Engine:
                 best = max(range(len(part_lines)), key=lambda i: relevance(part_lines[i]))
                 parts, start = [" ".join(part_lines[best:])], 0
             quote = " ".join(" ".join(parts[start:]).split()[:limit])
-        while len(chosen) > 1 and quote in text_of(chosen[1:]):
-            chosen = chosen[1:]
-        while len(chosen) > 1 and quote in text_of(chosen[:-1]):
-            chosen = chosen[:-1]
+        head, tail = _quote_lines([flat(note_lines[n]) for n in chosen], quote)
+        chosen = chosen[head:tail + 1]
         last = chosen[-1]
         ends_turn = text_of(chosen).endswith(quote) and not any(line.strip() for line in note_lines[last + 1:end])
-        if reply and ends_turn and quote.endswith("?"):
+        if reply and ends_turn and (quote.endswith(("?", "？")) or
+                                    (not quote.endswith((".", "!", "。", "！")) and _reply_after(note, section) is not None)):
             last, quote = self._reply(note, section, quote, min(limit, QUOTE_WORDS) - len(quote.split()), last)
         return chosen[0] + 1, last + 1, scrub(quote)
 
@@ -1610,8 +2082,9 @@ class Engine:
         turns = note.sections
         after = next((turns[i + 1] for i in range(len(turns) - 1) if turns[i] == section), None)
         speaker = _speaker(section[1])
-        if (after is None or after[0] != section[2] or speaker is None or _speaker(after[1]) in (None, speaker)
-                or room < len(note.lines[after[0]].split()) + MIN_QUOTE_WORDS):
+        paired = after is not None and after == _reply_after(note, section)
+        if (after is None or after[0] != section[2] or room < len(note.lines[after[0]].split()) + MIN_QUOTE_WORDS
+                or not paired and (speaker is None or _speaker(after[1]) in (None, speaker))):
             return last, quote
         body = [n for n in range(after[0] + 1, after[2]) if note.lines[n].strip()]
         if not body:
@@ -1630,26 +2103,56 @@ class Engine:
         Return (hits without the older side, warning lines, keys those warnings name, {older key: newer key})."""
         notes, dropped, warnings, keys = self.corpus.notes, {}, [], []
         wanted = set(terms(query))
-        strong = [h for h in hits if (linked or h.coverage >= floor) and not notes[h.key].stale]
-        shown = {h.key for h in strong}
+        subject = set() if linked else set(terms(" ".join(claims(query))))
+        strong, shown = [], set()
+        for hit in hits:
+            if hit.key not in shown and (linked or hit.coverage >= floor) and not notes[hit.key].stale:
+                strong.append(hit)
+                shown.add(hit.key)
         strong += [Hit(k, _lead(notes[k]), 0.0, 0.0) for k in dict.fromkeys(recalled)
                    if k in notes and k not in shown and notes[k].sections and not notes[k].stale]
         for number, a in enumerate(strong):
             for b in strong[number + 1:]:
-                if a.key in dropped or b.key in dropped:
+                if a.key == b.key or a.key in dropped or b.key in dropped:
                     continue
                 titles = set(terms(notes[a.key].title)), set(terms(notes[b.key].title))
                 shorter, longer = sorted(titles, key=len)
                 if linked and (not shorter or not shorter.issubset(longer)):
                     continue
-                if len(titles[0] & titles[1]) * 2 < len(shorter) or (titles[0] ^ titles[1]) & wanted:
+                same_title = not (len(titles[0] & titles[1]) * 2 < len(shorter) or (titles[0] ^ titles[1]) & wanted)
+                if not same_title and (linked or not all(notes[h.key].date for h in (a, b))
+                                       or not titles[0] & titles[1] and not subject & (titles[0] | titles[1])):
                     continue
                 entries = _entry(notes[a.key].title), _entry(notes[b.key].title)
                 if all(entries) and entries[0] != entries[1]:
                     continue
                 quotes = [self._quote(h.key, h.section, query, QUOTE_WORDS, reply=False)[2] for h in (a, b)]
+                said = [set(terms(q)) for q in quotes]
+                if subject:
+                    covered = [wanted & (said[i] | titles[i]) for i in (0, 1)]
+                    disputed = set(terms(" ".join(claims(quotes[0]) ^ claims(quotes[1]))))
+                    if (covered[0] ^ covered[1]) - disputed or not subject <= covered[0] | covered[1]:
+                        continue
+                if not linked and not (same_title and titles[0] & titles[1] & wanted):
+                    asked, named = set(names_in(query)), [set(names_in(q)) for q in quotes]
+                    values = [claims(q) - {w.lower() for n in names_in(q) for w in n.split()} for q in quotes]
+                    subjects = values[0] != values[1]
+                    if ((titles[0] ^ titles[1]) & wanted - (said[0] & said[1])
+                            or asked and subjects and not asked & named[0] & named[1]
+                            or not same_title and not named[0] & named[1]
+                            or 2 * len(said[0] & said[1]) < min(map(len, said)) or _swapped(*quotes)):
+                        continue
+                leads = [terms(notes[h.key].title)[:1] for h in (a, b)]
+                if (all(lead and lead[0] not in titles[1 - i] and lead[0] in said[i] - said[1 - i]
+                        for i, lead in enumerate(leads))
+                        and not any(_VERSION_LEAD.match(notes[h.key].title) for h in (a, b))
+                        and not any(_CHANGE.search(q) for q in quotes)):
+                    continue
                 values = [claims(q) for q in quotes]
                 if not all(values) or values[0] == values[1]:
+                    continue
+                logs = [f"{notes[h.key].title}\n{q}" for h, q in zip((a, b), quotes)]
+                if all(_DAY.search(notes[h.key].title) for h in (a, b)) and not same_topic(query, *logs):
                     continue
                 newer = self._newer(a.key, b.key, *quotes)
                 if newer:
@@ -1662,7 +2165,111 @@ class Engine:
                     warnings.append(f"- {CONFLICT}: {notes[a.key].path} and {notes[b.key].path} disagree, "
                                     "and nothing marks or dates either one as newer")
                     keys += [a.key, b.key]
-        return [h for h in hits if h.key not in dropped], warnings, keys, dropped
+        first, kept = {}, {}
+        for hit in hits:
+            if hit.key not in dropped:
+                first.setdefault(hit.key, hit)
+        for hit in hits:
+            shown = hit if hit.key not in dropped else first.get(_final(dropped, hit.key))
+            if shown:
+                kept.setdefault((shown.key, shown.section), shown)
+        return list(kept.values()), warnings, keys, dropped
+
+    def _same_subject(self, hits, query):
+        """Dated entries, such as meeting notes, that state the asked attribute of a name the question uses, in any
+        wording, and that the hits miss: the newer entry that replaced a hit, or the older one a hit replaced."""
+        notes, names = self.corpus.notes, names_in(query)
+        wanted = set(terms(query)) - set(terms(" ".join(names))) - set(terms(" ".join(claims(query))))
+        if not names or not wanted:
+            return []
+        shown, found = {h.key: h for h in hits}, []
+        for name in names:
+            for hit in (h for asked in (f"{name} {' '.join(sorted(wanted))}", name)
+                        for h in self.search(asked, BRIEF_NOTES)[0]):
+                note = notes[hit.key]
+                if note.stale or not (note.date and _DAY.search(note.title)):
+                    continue
+                clue = self._clue(hit.key, hit.section, wanted)
+                line = clue and note.lines[clue[0]]
+                shared = len(wanted & set(terms(line or "")))
+                if (line and name.lower() in line.lower()
+                        and (2 * shared >= len(wanted) or shared >= 2 and _CHANGE.search(line))
+                        and not any(h is shown.get(hit.key) for h in found)):
+                    found.append(shown.get(hit.key) or Hit(hit.key, clue, hit.score, hit.coverage))
+                    shown[hit.key] = found[-1]
+        return found
+
+    def _older_entries(self, hits, query):
+        """{(key, section): date of the newer entry} for hits in dated notes, such as meeting notes, whose quote a
+        newer dated note among the hits answers differently. Both stay visible; only the newer one is current. When the
+        question names something, both quotes must share that name. A question with only one-word names needs the newer
+        quote to hold each of them the older quote holds."""
+        notes, older = self.corpus.notes, {}
+        words, every = _asked_words(query)
+        dated = [(h, self._quote(h.key, h.section, query, QUOTE_WORDS, reply=False)[2]) for h in hits
+                 if _DAY.search(notes[h.key].title) and notes[h.key].date]
+        named = bool(names_in(query))
+        for old, was in dated:
+            held = [w for w in words if every and w in was.lower()]
+            for new, says in dated:
+                if (notes[new.key].date > notes[old.key].date and newer_answer(query, says, was, named=named)
+                        and all(w in says.lower() for w in held)):
+                    older[old.key, old.section] = max(notes[new.key].date, older.get((old.key, old.section), ""))
+        return older
+
+    def _upstream_change(self, text, day, hops=CHAIN_HOPS):
+        """(what changed, its date, a hit for its newest statement, every dated statement of it) for the first fact
+        `text` depends on that an entry dated after `day` changed, directly or through a fact that in turn depends on
+        one; or None."""
+        notes = self.corpus.notes
+        for up, owner, value in dependencies(text):
+            owners = [owner] if owner else [n for n in names_in(text) if n.lower() not in value.lower()]
+            wanted, said, seen = set(terms(up)), [], set()
+            for other in (h for o in owners for h in self.search(f"{o} {up}", BRIEF_NOTES)[0]):
+                if (other.key, other.section) in seen:
+                    continue
+                seen.add((other.key, other.section))
+                note = notes[other.key]
+                clue = note.date and not note.stale and self._clue(other.key, other.section,
+                                                                   wanted | set(terms(" ".join(owners))))
+                line = clue and note.lines[clue[0]]
+                if (line and flat(line).lstrip("-* ") not in flat(text)
+                        and 2 * len(wanted & set(terms(line))) >= len(wanted) and any(o.lower() in line.lower() for o in owners)
+                        and not any(wanted <= set(terms(u)) for u, _, _ in dependencies(line))):
+                    said.append((note.date, other.key, clue, line))
+            said.sort(key=lambda s: s[0])
+            what = f"the {up}{f' for {owner}' if owner else ''}"
+            if not said or said[-1][0] <= day and hops <= 1:
+                continue
+            date, key, clue, line = said[-1]
+            before = [s for s in said[:-1] if s[0] <= day] or said[:-1][:1]
+            if date > day and upstream_changed(value, before[-1][3] if before else "", line, owners):
+                return what, date, Hit(key, clue, 0.0, 0.0), said
+            deeper = hops > 1 and self._upstream_change(line, day, hops - 1)
+            if deeper:
+                return f"{what}, which depends on {deeper[0]}", *deeper[1:3], said
+        return None
+
+    def _dependents(self, hits, query):
+        """Claims in dated notes that depend on another fact ("if the region changes", "picked because the database is
+        X") that a later dated entry changed. Return ({(key, section): label for the claim}, {(key, section): hits for
+        the newest statement of what changed}, {(key, section): date} for older statements of it among the hits)."""
+        notes, asked = self.corpus.notes, [n.lower() for n in names_in(query)]
+        recheck, upstream, older = {}, {}, {}
+        for hit in hits:
+            day = notes[hit.key].date
+            text = self._quote(hit.key, hit.section, query, QUOTE_WORDS, reply=False)[2]
+            found = day and not (asked and not any(n in text.lower() for n in asked)) and self._upstream_change(text, day)
+            if not found:
+                continue
+            what, date, newest, said = found
+            recheck[hit.key, hit.section] = f"needs recheck: it depends on {what}, which an entry dated {date} changed"
+            upstream[hit.key, hit.section] = [Hit(newest.key, newest.section, hit.score, hit.coverage)]
+            for h in hits:
+                if any(h.key == k != newest.key and flat(t).lstrip("-* ") in
+                       self._quote(h.key, h.section, query, QUOTE_WORDS, reply=False)[2] for _, k, _, t in said):
+                    older[h.key, h.section] = date
+        return recheck, upstream, older
 
     def _newer(self, a, b, quote_a, quote_b):
         """Return (newer key, older key, reason), or None when neither a date nor the wording settles it."""
@@ -1679,7 +2286,7 @@ class Engine:
     def _reread(self, keys):
         """True when every file on disk still has the bytes that were indexed."""
         same = True
-        for key in keys:
+        for key in dict.fromkeys(keys):
             note = self.corpus.notes[key]
             try:
                 data = read_bytes(note.source.root, note.rel)[0]
@@ -1701,20 +2308,48 @@ class Engine:
                         raise IndexInvalid(f"cached raw_newer disagrees with signed file for {key}")
         return same
 
+    @contextlib.contextmanager
+    def _approved_notes(self):
+        if not self.replacements:
+            yield
+            return
+        from collections import ChainMap
+
+        notes = self.corpus.notes
+        overrides = {}
+        for source in self.corpus.sources:
+            prefix = source.root + "/"
+            for old, new in self.replacements.items():
+                if not old.startswith(prefix) or not new.startswith(prefix):
+                    continue
+                key = source.label + "/" + old[len(prefix):]
+                target = source.label + "/" + new[len(prefix):]
+                if key in notes and target in notes and not notes[key].stale and not notes[target].stale:
+                    overrides[key] = copy.copy(notes[key])
+                    overrides[key].superseded_by = [target]
+        self.memo = None
+        self.corpus.notes = ChainMap(overrides, notes)
+        try:
+            yield
+        finally:
+            self.corpus.notes = notes
+            self.memo = None
+
     def _stable(self, build, index=True):
+        why = "the cited files are changing"
         for _ in range(3):
             try:
                 self.refresh() if index else self.corpus.refresh()
-                text, keys = build()
+                with self._approved_notes():
+                    text, keys = build()
                 if self._reread(keys) and not self.corpus.returned():
                     return scrub(text)
             except StaleNoteRead as stale:
                 self.corpus.forget(stale.key)
-                continue
-            except (IndexInvalid, sqlite3.Error):
+            except (IndexInvalid, sqlite3.Error) as error:
                 self._recover_corrupt_disk_index()
-                continue
-        raise Changing("the cited files are changing; try again")
+                why = f"the search index could not be rebuilt ({error}); check free disk space"
+        raise Changing(f"{why}; try again")
 
     def _synthesis(self, query):
         """Return (text, reason withheld, keys it named)."""
@@ -1754,7 +2389,7 @@ class Engine:
 
     def _proposed(self, named, hits, stale, replaced):
         """Return hits for the live, current files that recall named, and add its out-of-date ones to `stale`."""
-        notes, found, targets = self.corpus.notes, {h.key: h for h in hits}, []
+        notes, found, targets = self.corpus.notes, {h.key: h for h in reversed(hits)}, []
         for key in named:
             if key not in notes:
                 continue
@@ -1842,7 +2477,7 @@ class Engine:
                 break
             seen |= wanted
             hop_query = " ".join(sorted(wanted | left))
-            found, _ = self.search(hop_query, BRIEF_NOTES)
+            found, _ = self.search(hop_query, BRIEF_NOTES, per_note=1)
             used = {h.key for h in chain}
             found = [h for h in found if h.key not in used and all(self._in_note(t, key_index[h.key]) for t in wanted)]
             found, _, disputed, _ = self._unmarked(found, hop_query, floor=0)
@@ -1861,14 +2496,154 @@ class Engine:
         needs = [(links[n - 1] if n else set()) | (links[n] if n < kept - 1 else landing) for n in range(kept)]
         return chain[:kept], needs, [h.replaces for h in chain[1:kept] if h.replaces]
 
+    def _graded(self, query, hits, limit):
+        """Order hits by the grader's relevance, keeping the local order inside a grade. Grade 0 is dropped, and a
+        set with nothing above grade 1 counts as a weak match. Without a usable answer the local order stands."""
+        if self.grader is None or not hits:
+            return hits[:limit]
+        from .rerank import grades
+
+        passages = []
+        for hit in hits:
+            note, (begin, heading, end) = self.corpus.notes[hit.key], hit.section
+            passages.append(scrub(f"{note.title}\n{heading}\n" + " ".join(" ".join(note.lines[begin:end]).split()[:190])))
+        found = grades(self.grader, query, passages)
+        if found is None:
+            return hits[:limit]
+        order = sorted((n for n, grade in enumerate(found) if grade), key=lambda n: (-found[n], n))[:limit]
+        return [Hit(h.key, h.section, h.score, max(h.coverage, MIN_COVERAGE) if found[n] >= 2
+                    else min(h.coverage, WEAK_COVERAGE), h.replaces) for n in order for h in (hits[n],)]
+
+    def _trail(self, query, hits):
+        """Finder(...).trail(hits) for this question, worked out once while the notes stay the same."""
+        memo = getattr(self, "_trail_memo", None)
+        if memo is None or memo[0] != query or memo[1] is not self.corpus.notes:
+            self._trail_memo = query, self.corpus.notes, Finder(self, query, terms).trail(hits)
+        return self._trail_memo[2]
+
+    def _trail_brief(self, query, trail, cap, max_words, render):
+        """(brief, keys) for a trail through unlinked notes, or None when the brief cannot show all of it."""
+        notes = self.corpus.notes
+        steps = [Hit(f.line.key, f.line.section, 0.0, 1.0, about=f.line.text) for f in trail.facts][:cap]
+
+        def line(found):
+            return f"{notes[found.key].path}:{found.section[0] + 1}"
+
+        shown = {(f.line.key, f.line.section[0]) for f in trail.facts}
+        notices = [(f"- {line(old)} may be out of date (not marked): {line(new)} is newer", [old.key, new.key])
+                   for old, new in trail.replaced.items() if (new.key, new.section[0]) in shown]
+        brief, keys, _ = render(steps, (), notices, trail.weight >= SURE)
+        quotes = defaultdict(str)
+        for title, quote in itertools.pairwise(scrub(self._deliver(brief, keys, max_words)).split("\n")):
+            if title.startswith("- ") and quote.startswith('  "'):
+                quotes[title[2:].rpartition(" [")[0].rpartition(":")[0]] += quote
+        if all(any(notes[f.line.key].path.endswith(where) and need <= set(terms(quote))
+                   for where, quote in quotes.items()) for f, need in zip(trail.facts, self._needs(trail))):
+            return brief, keys
+        return None
+
+    @staticmethod
+    def _needs(trail):
+        """The words each quote of a trail must keep: the next name for a link, its question words for a fact."""
+        links = iter(trail.names[1:])
+        return [set(terms(f.line.text)) & f.found if f.found else set(terms(next(links))) for f in trail.facts]
+
+    def _without_look_alikes(self, query, hits, stale=()):
+        def text(key):
+            note = self.corpus.notes[key] if self.corpus.has(key) else None
+            return "\n".join([note.title or "", *note.lines]) if note else ""
+        keep = keep_named(query, [text(h.key) for h in hits], [text(key) for key in stale])
+        return [h for h, kept in zip(hits, keep) if kept]
+
+    def _subjects(self, query):
+        """One term for each name the query gives in capitals: the name's rarest word the notes hold. In "What is
+        Mizene Fernhill Media's phone?" that is mizene, which tells it apart from every other Fernhill Media."""
+        found = set()
+        for run in re.findall(r"\b[A-Z][\w&'’-]*(?:\s+[A-Z][\w&'’-]*)*", query):
+            words = [t for word in run.split() if word not in _NOT_NAME and word.lower() not in _MONTH_NAMES
+                     for t in terms(word) if self._disk_index.term_note_df(t)]
+            if words:
+                found.add(max(sorted(words), key=self._idf))
+        return sorted(found)
+
+    def _units(self, key, subjects):
+        """(terms, line) for the lines of note `key` about a subject: lines naming one, or every line under a title
+        or heading naming one."""
+        note = self.corpus.notes[key]
+        titled, heading, units = bool(subjects & set(terms(note.title or ""))), False, []
+        for line in note.lines:
+            if line.startswith("#"):
+                heading = bool(subjects & set(terms(line)))
+                continue
+            words = set(terms(line))
+            if titled or heading or subjects & words:
+                units.append((words, line))
+        return units
+
+    def _owned_elsewhere(self, term, subjects):
+        """Whether some note line records `term` as another named subject's own, as in "Bob's home address"."""
+        for key in self._disk_index.note_keys(term):
+            if not self.corpus.has(key):
+                continue
+            for line in self.corpus.notes[key].lines:
+                owner = _POSSESSIVE.search(line)
+                if owner and term in terms(line[owner.end():]) and not subjects & set(terms(line)):
+                    return True
+        return False
+
+    def _near_miss(self, query, hits, subjects):
+        """True when the notes know the subjects and know the asked-for attribute, but never together, even in the
+        notes titled by names their lines link to: the attribute appears only for other named subjects."""
+        named = {t for word in _CAPITALIZED_WORD.findall(query) for t in terms(word)}
+        asked = {t for t in terms(query) if t not in named and t not in _OPERATORS and not t.isdigit()
+                 and self._disk_index.term_note_df(t)}
+        if not asked:
+            return False
+        known, units = set(subjects), [unit for h in hits for unit in self._units(h.key, subjects)]
+        for _ in range(CHAIN_HOPS):
+            linked = {t for _, line in units for word in _CAPITALIZED_WORD.findall(line) if word not in _NOT_NAME
+                      for t in terms(word)} - known
+            titled = [h.key for h in hits if linked & set(terms(self.corpus.notes[h.key].title or ""))]
+            if not titled:
+                break
+            known |= linked
+            units += [(set(terms(line)), line) for key in titled for line in self.corpus.notes[key].lines]
+        return any(not any(t in words for words, _ in units) and self._owned_elsewhere(t, known)
+                   for t in sorted(asked))
+
+    def _naming_first(self, query, limit, reference_date):
+        """Search, then move look-alikes after the rest, keeping score order otherwise. A look-alike never says a name
+        the query asks about but says another name sharing a word with it, as Saffron Legal for Harbor Legal."""
+        asked = [(name.casefold(), set(terms(name))) for name in names_in(query)]
+        if not asked:
+            return self.search(query, limit, reference_date=reference_date)
+        hits, stale = self.search(query, limit * 3, reference_date=reference_date)
+
+        def look_alike(hit):
+            note = self.corpus.notes[hit.key]
+            text = "\n".join([note.title or "", *note.lines])
+            folded, others = text.casefold(), [set(terms(name)) for name in names_in(text)]
+            return any(phrase not in folded and any(other != name and other & name for other in others)
+                       for phrase, name in asked)
+
+        return sorted(hits, key=look_alike)[:limit], stale
+
+    @answer_time
     def ask(self, query, max_words=180, *, top_k=None, reference_date=None):
         return self._stable(lambda: self._brief(query, max_words, top_k=top_k, reference_date=reference_date))
 
     def _brief(self, query, max_words, *, top_k=None, reference_date=None):
         cap = None if top_k is None else max(1, int(top_k))
-        hits, stale = self.search(query, cap or BRIEF_NOTES, reference_date=reference_date)
+        wanted = cap or BRIEF_NOTES
+        hits, stale = self._naming_first(query, wanted if self.grader is None else max(wanted, GRADED_POOL),
+                                         reference_date)
+        hits = self._graded(query, self._without_look_alikes(query, hits, stale), wanted)
+        subjects = self._subjects(query)
+        if subjects and hits and self._near_miss(query, hits, set(subjects)):
+            return NO_MATCH, []
         extra = min(EXTRA_COVERAGE, hits[0].coverage) if hits else EXTRA_COVERAGE
-        hits = [h for rank, h in enumerate(hits) if h.coverage >= max(WEAK_COVERAGE, extra if rank >= HITS else 0)]
+        hits = [h for rank, h in enumerate(hits) if h.coverage >= max(WEAK_COVERAGE, extra if rank >= HITS and not any(
+            self._in_note(t, self.key_index[h.key]) for t in subjects) else 0)]
         weak = not (hits and hits[0].coverage >= MIN_COVERAGE)
         lone = self._semantic_only(query) if weak or any(h.meaning_only for h in hits) else None
         hits = [Hit(h.key, lone.section, h.score, h.coverage, h.replaces, True) if h.meaning_only else h
@@ -1894,6 +2669,21 @@ class Engine:
         keys_proposed = {h.key for h in proposed}
         hits = [h for h in hits if h.key not in keys_proposed]
         hits = hits[:1] + proposed + hits[1:] if strong else proposed + hits
+        added = self._same_subject(hits, query) if cap is None else []
+        hits = hits[:1] + [h for h in added if h not in hits[:1]] + [h for h in hits[1:] if h not in added]
+        older, (asked, every) = self._older_entries(hits, query), _asked_words(query)
+        newest = set(older.values())
+        front = [h for h in hits if (h in added or (h.key, h.section) in older or notes[h.key].date in newest)
+                 and (not asked or (all if every else any)(
+                     n in self._quote(h.key, h.section, query, QUOTE_WORDS, reply=False)[2].lower() for n in asked))]
+        lead = [h for h in hits[:1] if h not in front]
+        hits = lead + sorted(front, key=lambda h: (h.key, h.section) in older) + [
+            h for h in hits if h not in lead and h not in front]
+        recheck, upstream, older_upstream = self._dependents(hits, query) if cap is None else ({}, {}, {})
+        older.update(older_upstream)
+        hits = [h for hit in hits for h in (hit, *upstream.get((hit.key, hit.section), ()))]
+        whole = {(h.key, h.section) for found in upstream.values() for h in found} | {
+            (h.key, h.section) for h in front if (h.key, h.section) not in older}
         if not hits:
             return "\n".join([NO_MATCH, withheld] if reason else [NO_MATCH]), []
 
@@ -1901,13 +2691,14 @@ class Engine:
             newer = ", ".join(notes[k].path for k in self.corpus.current(key)) or "no current note"
             return f"- {notes[key].path} is out of date. Replaced by: {newer}", [key]
 
-        def render(hits, added=()):
+        def render(hits, added=(), notices=(), sure=None):
             """Return (brief, cited keys, the warning and synthesis parts it shows), warning about `added` last."""
-            header = DATA_WARNING if strong else f"{WEAK}\n{DATA_WARNING}"
+            header = DATA_WARNING if (strong if sure is None else sure) else f"{WEAK}\n{DATA_WARNING}"
             warnings = [out_of_date(key) for key in stale]
             if conflicts:
                 warnings.append(("\n".join(conflicts), conflict_keys))
             warnings += [out_of_date(key) for key in added if key not in stale]
+            warnings += notices
             if text:
                 synthesis = [(f"Synthesized Context ({self.backend.label}; its cited files are live, current and "
                               f"unchanged, but the wording is not proof)\n{text}", named)]
@@ -1916,6 +2707,8 @@ class Engine:
             reserved = sum(len(part.split()) for part, _ in [*warnings, *synthesis]) + 2 * bool(warnings)
             used, keys, sources, extra, share = len(header.split()), [], [], [], QUOTE_WORDS
 
+            cited_ranges = defaultdict(list)
+
             def add(group, text, cited=()):
                 nonlocal used
                 size = len(text.split())
@@ -1923,20 +2716,29 @@ class Engine:
                     group.append(text)
                     keys.extend(cited)
                     used += size
+                    return True
+                return False
 
             def add_source(hit, section, group=sources):
-                path, limit = notes[hit.key].path, share
-                state = f"[{self._state(hit.key)}{', proposed by recall' if hit.key in keys_proposed else ''}]"
+                path, limit = notes[hit.key].path, QUOTE_WORDS if (hit.key, section) in whole else share
+                newer = older.get((hit.key, section))
+                state = recheck.get((hit.key, section)) or (
+                    f"older, an entry dated {newer} answers this differently" if newer else self._state(hit.key))
+                state = f"[{state}{', proposed by recall' if hit.key in keys_proposed else ''}]"
                 if not sources:
                     limit = max(1, min(limit, max_words - used - len(f"- {path} {state}".split())))
-                first, last, quote = self._quote(hit.key, section, query, limit)
+                first, last, quote = (self._choose_quote(hit.key, section, hit.about, limit, False) if hit.about else
+                                      self._quote(hit.key, section, query, limit))
+                if any(lo <= first and last <= hi for lo, hi in cited_ranges[hit.key]):
+                    return
                 where = f"{path}:{first}" + (f"-{last}" if last > first else "")
                 context = "; ".join(f'L{n} "{text}"' for n, text in self._context(hit.key, section, first)
                                     if n < first)
                 entry = f"- {where} {state}\n  \"{quote}\""
                 if context and (sources or used + len(f"{entry}{CONTEXT}{context}".split()) <= max_words):
                     entry += CONTEXT + context
-                add(group, entry, [hit.key])
+                if add(group, entry, [hit.key]):
+                    cited_ranges[hit.key].append((first, last))
 
             add_source(hits[0], hits[0].section)
             share = max(MIN_QUOTE_WORDS, min(QUOTE_WORDS, (max_words - used - reserved) // max(1, len(hits) - 1) - SOURCE_WORDS))
@@ -1951,22 +2753,28 @@ class Engine:
                 if hit.key not in keys_proposed:
                     add_source(hit, hit.section)
             decision = decision_section(notes[hits[0].key])
-            if decision and decision != hits[0].section:
+            if decision and not any(h.key == hits[0].key and h.section == decision for h in hits):
                 second = []
                 add_source(hits[0], decision, second)
                 sources[1:1] = second
             return "\n".join([header, *sources, *extra]), keys, extra
 
         plain = render(hits)
+        trail, subjects, direct = self._trail(query, hits) if cap is None or cap > 1 else (None, [], 1.0)
         hops = CHAIN_HOPS if cap is None else min(CHAIN_HOPS, cap - 1)
         chain, needs, added = self._chain(query, hits[0], replaced, hops)
-        if chain:
+        if chain and (trail is None or {f.line.key for f in trail.facts} < {h.key for h in chain}):
             chained = {h.key for h in chain}
             brief, keys, _ = render((chain + [h for h in hits[1:] if h.key not in chained])[:cap], added)
             shown = scrub(self._deliver(brief, keys, max_words))
             if all(part in brief for part in plain[2]) and all(
                     need <= set(terms(self._shown(shown, h.key))) for h, need in zip(chain, needs)):
                 return brief, keys
+        found = trail and self._trail_brief(query, trail, cap, max_words, render)
+        if found:
+            return found
+        if not trail and subjects and direct < SURE:
+            return render(hits, sure=False)[:2]
         return plain[:2]
 
     def _deliver(self, brief, keys, max_words):
@@ -1983,7 +2791,8 @@ class Engine:
                 return quote
         return ""
 
-    def locate(self, topic, top_k=5, *, per_note=1, reference_date=None):
+    @answer_time
+    def locate(self, topic, top_k=5, *, per_note=_AUTO_PER_NOTE, reference_date=None):
         def build():
             wanted = top_k
             while True:
@@ -1992,7 +2801,7 @@ class Engine:
                 if len(matching) >= top_k or len(hits) < wanted:
                     break
                 wanted *= 2
-            hits = matching[:top_k]
+            hits = self._with_replies(matching, top_k, per_note)
             if not hits:
                 return NO_MATCH, []
             lines, keys = [], []
@@ -2009,22 +2818,27 @@ class Engine:
         return self._stable(build)
 
     def _call_with_retry(self, fn):
+        why = "the cited files are changing"
         for _ in range(3):
             try:
                 return fn()
             except StaleNoteRead as stale:
                 self.corpus.forget(stale.key)
-                continue
-            except (IndexInvalid, sqlite3.Error):
+            except (IndexInvalid, sqlite3.Error) as error:
                 self._recover_corrupt_disk_index()
-                continue
-        raise Changing("the cited files are changing; try again")
+                why = f"the search index could not be rebuilt ({error}); check free disk space"
+        raise Changing(f"{why}; try again")
 
     def rank(self, query):
         def _run():
             self.refresh()
             hits, _ = self.search(query, HITS)
-            return (hits[0].coverage, hits[0].score) if hits else (0.0, 0.0)
+            if not hits:
+                return 0.0, 0.0
+            hit = hits[0]
+            title = self.corpus.notes[hit.key].title or ""
+            named = len(set(terms(query)).intersection(terms(title))) >= 2
+            return hit.coverage + (MIN_COVERAGE if named and hit.coverage >= MIN_COVERAGE else 0), hit.score
         return self._call_with_retry(_run)
 
     def find(self, path):

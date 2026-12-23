@@ -1,59 +1,58 @@
 # Memory Arena v1 leaderboard
 
-Measured on this machine on 2026-12-15T04:03:28+00:00 (Python 3.12.16, Linux x86_64, 9 CPUs). Every number below came from running the systems here. No model was called and no money was spent.
+Measured on this machine on 2026-12-16T21:44:19+00:00 (Python 3.14.4, Linux x86_64, 8 CPUs). Every number below came from running the systems here. No model was called and no money was spent.
 
 ## 1. Past chat and note recall
 
-| Measure | ColdMemory | Plain Markdown full dump | Naive BM25 RAG | AI-Memory-Book |
-| --- | --- | --- | --- | --- |
-| Facts found (%) | 100 | 100 | 100 | 100 |
-| Current rule kept after a context compaction (%) | 89.78 | 24.35 | 24.35 | 100 |
-| All after-compaction rule questions passed (%) | 90.6 | 22.4 | 22.4 | 100 |
+| Measure | ColdMemory | Plain Markdown full dump | Naive BM25 RAG |
+| --- | --- | --- | --- |
+| Facts found (%) | 100 | 100 | 100 |
+| Current rule kept after a context compaction (%) | 89.78 | 24.35 | 24.35 |
+| All after-compaction rule questions passed (%) | 90.6 | 22.4 | 22.4 |
 
 ## 2. Decisions and dropped rules
 
-| Measure | ColdMemory | Plain Markdown full dump | Naive BM25 RAG | AI-Memory-Book |
-| --- | --- | --- | --- | --- |
-| Current rule shown, warm (%) | 100 | 100 | 100 | 100 |
-| Any old or dropped rule shown, warm (%) | 0 | 100 | 100 | 0 |
-| Any old or dropped rule shown after a compaction (%) | 0 | 77.6 | 77.6 | 0 |
-| Dropped rule kept out after a compaction (%) | 100 | 0 | 0 | 100 |
+| Measure | ColdMemory | Plain Markdown full dump | Naive BM25 RAG |
+| --- | --- | --- | --- |
+| Current rule shown, warm (%) | 95 | 100 | 100 |
+| Any old or dropped rule shown, warm (%) | 0 | 100 | 100 |
+| Any old or dropped rule shown after a compaction (%) | 0 | 77.6 | 77.6 |
+| Dropped rule kept out after a compaction (%) | 100 | 0 | 0 |
 
 ## 3. Source trail and zero made-up sources
 
-| Measure | ColdMemory | Plain Markdown full dump | Naive BM25 RAG | AI-Memory-Book |
-| --- | --- | --- | --- | --- |
-| file:line sources that match the disk (%) | 100 | n/a | 99.71 | 100 |
-| Deleted file gone on the next turn (%) | 100 | 100 | 0 | 100 |
-| No look-alike fact from another project (%) | 20 | 0 | 0 | 100 |
-| Made-up sources for never-written facts | 0 | 0 | 0 | 0 |
+| Measure | ColdMemory | Plain Markdown full dump | Naive BM25 RAG |
+| --- | --- | --- | --- |
+| file:line sources that match the disk (%) | 100 | n/a | 99.71 |
+| Deleted file gone on the next turn (%) | 100 | 100 | 0 |
+| No look-alike fact from another project (%) | 20 | 0 | 0 |
+| Made-up sources for never-written facts | 0 | 0 | 0 |
 
 ## 4. Speed, size and cost
 
-| Measure | ColdMemory | Plain Markdown full dump | Naive BM25 RAG | AI-Memory-Book |
-| --- | --- | --- | --- | --- |
-| Tool list tokens loaded once | 692 | 0 | 0 | 0 |
-| Tokens added per turn, mean | 477.2 | 17,417 | 3,748.9 | 16.6 |
-| Tokens added per turn, max | 578 | 30,285 | 4,010 | 73 |
-| Token growth, last 50 compactions vs first 50 | 1.04 | 18.8 | 2.59 | 0.95 |
-| Warm answer time p50 (ms) | 7 | 18.75 | 0.56 | 2.08 |
-| Warm answer time p95 (ms) | 11.29 | 22.44 | 0.91 | 2.85 |
-| Warm answer time p99 (ms) | 44.22 | 49.91 | 3.29 | 3.56 |
-| Cold answer time p50 (ms) | 90.93 | 43.08 | 90.83 | 73.99 |
-| Cold answer time p95 (ms) | 112.51 | 75.64 | 129.71 | 92.24 |
-| Cold answer time p99 (ms) | 170.43 | 94.41 | 195.25 | 134.42 |
-| After-compaction answer time drift, last 50 vs first 50 | 1.02 | 13.75 | 9.63 | 1.14 |
-| New rule findable after (ms), p50 | 34.39 | 22.2 | 30.17 | 1.79 |
-| New rule findable after (ms), max | 652.68 | 31.7 | 32.35 | 1.87 |
-| Money spent on this run ($) | 0 | 0 | 0 | 0 |
-| Model input cost of added tokens per 10,000 turns ($) | 19.09 | 696.68 | 149.96 | 0.67 |
+| Measure | ColdMemory | Plain Markdown full dump | Naive BM25 RAG |
+| --- | --- | --- | --- |
+| Tool list tokens loaded once | 692 | 0 | 0 |
+| Tokens added per turn, mean | 482.4 | 17,417 | 3,748.9 |
+| Tokens added per turn, max | 579 | 30,285 | 4,010 |
+| Token growth, last 50 compactions vs first 50 | 1.07 | 18.8 | 2.59 |
+| Warm answer time p50 (ms) | 29.22 | 68.87 | 1.62 |
+| Warm answer time p95 (ms) | 69.47 | 105.05 | 4.66 |
+| Warm answer time p99 (ms) | 136.79 | 137.7 | 5.65 |
+| Cold answer time p50 (ms) | 275.71 | 132.67 | 240.82 |
+| Cold answer time p95 (ms) | 354.98 | 184.31 | 313.55 |
+| Cold answer time p99 (ms) | 403.46 | 221.78 | 326.91 |
+| After-compaction answer time drift, last 50 vs first 50 | 0.62 | 18.23 | 10.81 |
+| New rule findable after (ms), p50 | 103.36 | 72.95 | 97.34 |
+| New rule findable after (ms), max | 1,267.37 | 92.06 | 104.66 |
+| Money spent on this run ($) | 0 | 0 | 0 |
+| Model input cost of added tokens per 10,000 turns ($) | 19.29 | 696.68 | 149.96 |
 
 ## Run notes
 
 - ColdMemory: new rules never found within 20 tries: 0. Cold and warm answers scored the same on 50/50 cold runs.
 - Plain Markdown full dump: new rules never found within 20 tries: 0. Cold and warm answers scored the same on 50/50 cold runs.
 - Naive BM25 RAG: new rules never found within 20 tries: 0. Cold and warm answers scored the same on 50/50 cold runs.
-- AI-Memory-Book: new rules never found within 20 tries: 0. Cold and warm answers scored the same on 50/50 cold runs.
 
 ## How it works
 
@@ -79,7 +78,7 @@ python3 benchmarks/memory-arena/run_arena.py --out arena-results
 
 - corpus.json: `6a61bf48862c0239f8a5dc86c7553d93c9f4f107ca468f0cd8179d26c0b5e0bb`
 - tasks.json: `5c8e0dce812aa27171c972c64cfbb1f42095ba93f8684895cf6cb13ea7ac325a`
-- runner code: `c805a48bd6edb410e3908cba713b383fe17b52b5252159ba89c2c60a043fb83e`
-- results: `254d011b24328f5c3b709e357f6cbab897a870ccbeaab689f4f101785aedda89`
+- runner code: `6ad5e7ef8096d1e698ef29d4c015d3d3099903b68db6c2559505451439819ec7`
+- results: `ee9874310eebfffef7e2ddfcc32acfc90419e7aef8c7c951590579d753015942`
 
 The results checksum covers every field of leaderboard.json except itself, including the environment, the time it was made and the example input price.

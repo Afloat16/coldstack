@@ -34,6 +34,7 @@ from urllib.parse import quote
 from . import ledger
 from .cartridge_spec import _check_private
 from .redact import MARK, scrub
+from .sessions import json_or_text
 
 TOOLS = ("claude-mem", "server-memory", "mem0", "letta", "basic-memory", "hindsight")
 SECRET_NAMES = ("auth.json", "credentials.json", "harbor.env")
@@ -148,17 +149,8 @@ def _rows(db, table):
     return [dict(row) for row in db.execute(f'SELECT * FROM "{table}" ORDER BY rowid')]
 
 
-def _loads(value):
-    if isinstance(value, str):
-        try:
-            return json.loads(value)
-        except ValueError:
-            return value
-    return value
-
-
 def _bullets(value):
-    value = _loads(value)
+    value = json_or_text(value)
     if value in (None, "", [], {}):
         return []
     return [f"- {item}" for item in value] if isinstance(value, list) else [f"- {value}"]
@@ -536,7 +528,7 @@ def read_hindsight(plan, source):
     documents = {str(d.get("id")): d for d in tables["documents"]}
     for unit in tables["memory_units"]:
         plan.read += 1
-        meta = _loads(unit.get("metadata"))
+        meta = json_or_text(unit.get("metadata"))
         if _gone(unit) or _gone(meta):
             plan.deleted += 1
             if unit.get("id") is not None:

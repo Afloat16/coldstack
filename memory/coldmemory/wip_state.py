@@ -13,9 +13,10 @@ import re
 import stat
 import threading
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 
-from . import init_cmd, ledger, redact
+from . import ledger, redact
 from .cartridge_spec import _check_private
 
 WIP_DIR = "wip"
@@ -75,10 +76,15 @@ def _valid_iso_ts(value, default=None):
     return raw
 
 
+@lru_cache(maxsize=2048)
+def _scrubbed(text):
+    return " ".join(redact.scrub(text).replace("\u2014", "-").split())
+
+
 def _clean(text, limit=MAX_TEXT_CHARS):
     if not isinstance(text, str):
         return ""
-    cleaned = " ".join(redact.scrub(text).replace("\u2014", "-").split())
+    cleaned = _scrubbed(text)
     if len(cleaned) <= limit:
         return cleaned
     return cleaned[: max(1, limit - 3)].rstrip() + "..."
@@ -1288,7 +1294,9 @@ def render_compact_tasks(tasks, max_tokens, *, header=COMPACT_HEADER):
 def _store_for(args):
     if getattr(args, "store", None):
         return Path(args.store).expanduser().absolute()
-    return init_cmd.default_store()
+    from .init_cmd import default_store
+
+    return default_store()
 
 
 def _task_add_cmd(args):

@@ -11,10 +11,8 @@ import hashlib
 import json
 import os
 import re
-import subprocess
 import sqlite3
 import stat
-import tempfile
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -22,15 +20,30 @@ from pathlib import Path
 from collections import OrderedDict
 from functools import lru_cache
 
-from . import claim_admission
+from . import claim_admission, ledger, owner_memory
+from .owner_memory import OWNER_INDEX, OWNER_MORE as OWNER_MORE, owner_card_text as owner_card_text
 from .event_log import ProvenanceTier, verify_t0_claim
+from .limits import SAFETY_MS
+LATE = 'verification deadline'
 RULE_KINDS = {'rule', 'standing_rule', 'decision'}
 OWNER_CARD = 'owner-card-global.json'
+OWNER_ALL = 'owner-rules-all.json'
 OWNER_TOKENS = 280
 OWNER_FULL_RULES = 12
-OWNER_INDEX = 'Owner rules (_ledger/private/rules/<name>.md, line 7 unless :N; read before acting): '
+OWNER_INLINE_CHARS = 120
+OWNER_DECISION_LINES = 5
+_SHOUTED = re.compile(r"\b(?:NEVER|ALWAYS|MUST|BAN|BANNED|FORBIDDEN|DO NOT|DON['\u2019]T|ONLY)\b")
+_RULE_LABEL = re.compile(r'^(?:[-*]\s+)?(?:(?:\*\*|__)?(?:rule|standard)\s*(?:\*\*|__)?\s*:\s*(?:\*\*|__)?\s*)?', re.I)
 UUID_LIKE = re.compile(r'^(?:(?:mcp|thread|project|run)[-_:])?[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$', re.I)
 _GENERIC_TITLES = {'untitled', 'new thread', 'new chat'}
+PRODUCT_THREADS = 3
+_HOLDERS = {'', '/', 'projects', 'repos', 'code', 'src', 'workspace', 'workspaces', 'scratch', 'tmp'}
+_MODELS = 'opus|sonnet|haiku|fable|claude|gpt|astra|sol|terra|luna|codex|neon|gemini|grok'
+_TITLE_TAG = re.compile(rf'^\s*(?:\[\s*(?:{_MODELS})\b[^\]]*\]|(?:(?:{_MODELS})-)?w\d+-t\d+\b|[a-z]{{1,5}}-\d+(?=:))[\s:]*', re.I)
+_CHORE = re.compile(r'(?:confirm|(?:re-?)?review|(?:re-?)?check|independent review(?: of)?)\s+(?:pr|pull request)\b', re.I)
+_TASK_WORDS = frozenset('''add audit brutal build check clean confirm create deep finish final fix full harvest implement
+independent live make master merge move new pr prep profile refresh release remove repo review rewrite run security ship
+study sync test ui unify update upgrade verify visual wave write'''.split())
 _ALIAS_STOP = set('''the and for that this with are was were did does have has had not but you your all can just like
 what when where why how from into about right now still using use look need want know going thing things actually
 really okay lol yeah also already there here some more even only very much many back then them they their been being
@@ -87,8 +100,9 @@ def rule_history(store, rule_key=None):
     exists = store.db.execute("SELECT 1 FROM sqlite_master WHERE name='rule_audit'").fetchone()
     if not exists:
         return []
-    query = 'SELECT * FROM rule_audit'
-    rows = store.db.execute(query + (' WHERE rule_key=?' if rule_key is not None else '') + ' ORDER BY sequence',
+    query = ('SELECT * FROM rule_audit WHERE NOT EXISTS '
+             '(SELECT 1 FROM event WHERE eid=rule_audit.witness_eid AND deleted=2)')
+    rows = store.db.execute(query + (' AND rule_key=?' if rule_key is not None else '') + ' ORDER BY sequence',
                             (rule_key,) if rule_key is not None else ())
     return [dict(row, rule=json.loads(row['rule_json'])) for row in rows]
 
@@ -187,11 +201,77 @@ def milestone_rank(quote):
 def dedupe_milestones(items):
     newest = {}
     for item in items:
-        key = item['quote'].strip().casefold()
+        key = (item.get('title', ''), item['quote'].strip().casefold())
         if key not in newest or item['timestamp'] >= newest[key]['timestamp']:
             newest[key] = item
     kept = {id(item) for item in newest.values()}
     return [item for item in items if id(item) in kept]
+
+
+def project_name(path):
+    """The project a workspace folder belongs to: its repo folder, also for a worktree of it, without a -private or
+    -public ending. '' for a folder that only holds projects or scratch work."""
+    parts = Path(str(path)).parts
+    if '.worktrees' in parts:
+        parts = parts[:parts.index('.worktrees')]
+    elif 'worktrees' in parts[:-1]:
+        parts = parts[:parts.index('worktrees') + 2]
+    name = re.sub(r'(?:\.git|-private|-public)$', '', parts[-1]) if parts else ''
+    return '' if name.casefold() in _HOLDERS or parts[-2:-1] in (('home',), ('Users',)) else name
+
+
+def _project_key(name):
+    return re.sub(r'[^a-z0-9]', '', project_name(name).casefold()).removesuffix('s')
+
+
+def _clean_title(title):
+    """A thread title without the model tag, wave number or ticket number that T3 workers put in front."""
+    while (cleaned := _TITLE_TAG.sub('', title, count=1)) != title:
+        title = cleaned
+    return title.strip()
+
+
+def _title_project(title, projects, own):
+    """The project a cleaned title names: a known one, the thread's own when the name is short for it, or a product
+    name in mixed capitals that starts the title. '' when it names none."""
+    words = re.findall(r'[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*', title)
+    for index, word in enumerate(words):
+        key = _project_key(word)
+        if key in projects and (index == 0 or re.search(r'[a-z][A-Z]|[-\d]', word)):
+            return own if own and _project_key(own).startswith(key) else projects[key]
+    return words[0] if words and re.match(r'[A-Z][a-z]+[A-Z]', words[0]) else ''
+
+
+def _title_head(title):
+    """The two capitalized words that start a cleaned title, when they can name a product rather than a task."""
+    words = title.split()[:2]
+    if len(words) < 2 or not (re.fullmatch(r'[A-Z][a-z]+', words[0]) and re.fullmatch(r'[A-Z][a-z]+:?', words[1])):
+        return ''
+    head = ' '.join(words).rstrip(':')
+    return '' if _TASK_WORDS.intersection(head.casefold().split()) else head
+
+
+def _name_projects(events, project_roots):
+    """Set each T3 event's project from its thread title and its workspace folder. Two title words that start at least
+    PRODUCT_THREADS threads of one project name a product of their own."""
+    owns = {pid: project_name(root) for pid, root in (project_roots or {}).items() if root}
+    projects = {_project_key(name): name for name in owns.values() if name}
+    parsed, threads = {}, {}
+    for event in events:
+        if event['ref'].get('source') != 't3':
+            continue
+        title, own = event['ref'].get('thread_title', ''), owns.get(event['project_id'], '')
+        if (title, own) not in parsed:
+            cleaned = _clean_title(title)
+            parsed[title, own] = _title_project(cleaned, projects, own), _title_head(cleaned)
+        named, head = parsed[title, own]
+        if head and not named and event['thread_id']:
+            threads.setdefault((own, head), set()).add(event['thread_id'])
+    for event in events:
+        if event['ref'].get('source') == 't3':
+            own = owns.get(event['project_id'], '')
+            named, head = parsed[event['ref'].get('thread_title', ''), own]
+            event['project_name'] = named or (head if len(threads.get((own, head), ())) >= PRODUCT_THREADS else own)
 
 
 def _principal_name(raw):
@@ -211,22 +291,27 @@ def _stream(event):
         name = _principal_name(principal[1])
     root = ref.get('project_root') or ref.get('root') or ref.get('repo')
     if not name and root:
-        name = Path(root).name.removesuffix('.git')
+        name = project_name(root)
+    name = name or event.get('project_name')
     generic = title.strip().casefold() in _GENERIC_TITLES or bool(UUID_LIKE.fullmatch(title.strip()))
     project = event.get('project_id')
     if project and UUID_LIKE.match(str(project)) and ((title and not generic) or event.get('actor_id') or event['native_locator']):
         project = None
     name = name or project
+    tagged, title = title, _clean_title(title)
+    if not name and tagged and not generic and (not title or _CHORE.match(title)):
+        name = 'general'
     if not name and title and not generic:
-        name = re.split(r'\s*[:|/]\s*|\s+-\s+', title, maxsplit=1)[0]
+        name = _title_project(title, {}, '') or re.split(r'\s*[:|/]\s*|\s+-\s+', title, maxsplit=1)[0]
         name = re.sub(r'\b(?:[0-9a-f]{40}|\d+)\b', '', ' '.join(name.split()[:3]), flags=re.I).strip()
     name = name or event.get('actor_id')
-    if not name and event['native_locator']:
+    if not name and event['native_locator'] and ref.get('source') != 't3':
         path = Path(event['native_locator'])
         root = Path(ref.get('source_root', path.parent))
         cohesive = bool(ref.get('files')) and len(ref['files']) <= 8 and any('receipt' in name.lower() for name in ref['files'])
         standalone = not cohesive and (root == path or (path.parent == root and not re.fullmatch(r'(?:index|receipt|manifest|draft)(?:[-_]\d+)?', path.stem, re.I)))
-        name = path.stem if path.suffix and standalone else (path.parent.name if path.suffix else path.name)
+        folder = next((part for part in reversed(path.parent.parts) if not re.fullmatch(r'[\d-]+', part)), path.parent.name)
+        name = path.stem if path.suffix and standalone else (folder if path.suffix else path.name)
         if path.suffix and standalone:
             name = re.sub(r'(?:[-_]?\d+|[-_]?[0-9a-f]{40})$', '', name, flags=re.I) or path.parent.name
     name = name or event.get('project_id') or 'general'
@@ -368,14 +453,16 @@ def window_edges_passed(store, clock):
                if row['rule'].get(name) and not claim_admission.in_window(None, row['rule'][name], clock))
 
 
-def resolve_streams(store, now=None, archive_after_days=21):
+def resolve_streams(store, now=None, archive_after_days=21, project_roots=None):
     """Reduce the log without mutation or clock dependence unless now is supplied; rule windows always use now,
-    the wall clock when it is not supplied."""
+    the wall clock when it is not supplied. project_roots maps T3 project ids to workspace folders, so threads group
+    under their project."""
     clock = _date(now) if now is not None else _date(store.db.execute('SELECT max(coalesce(event_time,observed_time)) FROM event WHERE deleted=0').fetchone()[0])
     rule_clock = clock if now is not None else datetime.now(timezone.utc)
     from .card_router import parse_time_window
     windows = [parse_time_window(label, clock) for label in ('last night', 'today', 'yesterday', 'this week')]
     events = _events(store, [(_stamp(start), _stamp(end)) for start, end in windows])
+    _name_projects(events, project_roots)
     by_eid = {event['eid']: event for event in events}
     counted = set()
     window_keys = [(_stamp(start), _stamp(end), _stamp(start) + '/' + _stamp(end)) for start, end in windows]
@@ -409,6 +496,8 @@ def resolve_streams(store, now=None, archive_after_days=21):
             item['files'] = event['ref']['files']
         if event['tier'] == 1:
             item.update(kind=event['kind'], path=event['native_locator'])
+            if event['ref'].get('source') == 'obsidian':
+                item['authorship'] = event['ref'].get('authorship') or 'unknown'
         owner_verified = event['tier'] == 0 and verify_t0_claim(store, event['eid'], event['text'])[0]
         if event['tier'] == 0:
             if owner_verified:
@@ -432,8 +521,8 @@ def resolve_streams(store, now=None, archive_after_days=21):
             git_probes = [candidate for candidate in candidates if not candidate.get('spans') and (candidate.get('kind') == 'github_status' or re.match(r'^[0-9a-f]{40} ', candidate['quote']))][-2:]
             card['slot_b'] = sorted(cited.values(), key=lambda i: (not bool(re.match(r'^\s*(?:\*\*)?(?:Verdict|Status)(?:\*\*)?\s*:', i['quote'], re.I)), i['spans'][0]['line_lo'], i['spans'][0]['source_path']))[:8] + git_probes if cited else candidates[-2:]
         elif event['tier'] == 2 and event['kind'] == 'milestone':
-            title = re.sub(r'\[PRINCIPAL:\s*[^\]]+\]\s*', '', event['ref'].get('thread_title', ''), flags=re.I).strip()
-            item['quote'] = (title or item['quote'])[:480]
+            item['title'] = _clean_title(re.sub(r'\[PRINCIPAL:\s*[^\]]+\]\s*', '', event['ref'].get('thread_title', ''), flags=re.I))
+            item['quote'] = (item['quote'] or item['title'])[:480]
             group = event['thread_id'] and (event.get('scope') or 'private', event['thread_id'])
             if not group or event.get('window_0') is None:
                 for start, end, key in window_keys:
@@ -444,7 +533,7 @@ def resolve_streams(store, now=None, archive_after_days=21):
                     card['milestone_counts'][key] = card['milestone_counts'].get(key, 0) + event['window_' + str(i)]
                 counted.add(group)
             item.update(provider=event.get('provider', ''), actor=event.get('actor_id', ''), thread_id=event.get('thread_id', ''))
-            item['maintenance'] = any(milestone_rank(item['quote']))
+            item['maintenance'] = any(milestone_rank(item['title'] + ' ' + item['quote']))
             milestones = card['slot_c'] + [item]
             night_start, night_end, _ = window_keys[0]
             overnight = dedupe_milestones([m for m in milestones if night_start <= m['timestamp'] < night_end])
@@ -468,6 +557,7 @@ def resolve_streams(store, now=None, archive_after_days=21):
             continue
         rule = dict(revision['rule'])
         if by_eid[rule['eid']]['ref'].get('local_owner_file'):
+            rule['quote'] = ledger._visible(rule['quote'])
             rule.setdefault('spans', spans.get(rule['eid'], []))
         if rule['scope'] == 'global':
             global_rules.append(rule)
@@ -505,6 +595,14 @@ def resolve_streams(store, now=None, archive_after_days=21):
         card['spans'] = [span for item in card['slot_a'] + card['slot_b'] for span in item.get('spans', [])]
     return dict(streams=dict(sorted(streams.items())), alias={term: sorted(weights.items(), key=lambda pair: (-pair[1], pair[0]))
                 for term, weights in sorted(alias.items())}, global_rules=global_rules, action_rules=action_rules)
+
+
+def _most(count, fits):
+    low, high = 0, count
+    while low < high:
+        middle = (low + high + 1) // 2
+        low, high = (middle, high) if fits(middle) else (low, middle - 1)
+    return low
 
 
 def _fits(text, tokens):
@@ -555,7 +653,7 @@ def _span_bytes(source_path, span, deadline=None, stat_cache=None):
         source.seek(span['byte_lo'])
         while remaining > 0:
             if deadline is not None and time.monotonic() >= deadline:
-                raise ValueError('verification deadline')
+                raise ValueError(LATE)
             chunk = source.read(min(65536, remaining))
             if not chunk:
                 raise ValueError('short span')
@@ -571,25 +669,35 @@ def _span_bytes(source_path, span, deadline=None, stat_cache=None):
     return raw
 
 
+def _live_quote(item, stat_cache=None):
+    """The text of the item's first span while it still matches the file on disk, else None."""
+    span = item['spans'][0]
+    try:
+        raw = _span_bytes(span['source_path'], span, stat_cache=stat_cache)
+        if raw is None:
+            return None
+        text = raw.decode('utf-8')
+        return ledger._visible(text) if item.get('rule_key', '').startswith(('owner-ledger:', 'owner-memory:')) else text
+    except (OSError, UnicodeError, ValueError):
+        return None
+
+
 def render_evidence(item, compact=False, stat_cache=None):
     spans = item.get('spans', [])
     if spans:
         span = spans[0]
-        try:
-            raw = _span_bytes(span['source_path'], span, stat_cache=stat_cache)
-            if raw is not None:
-                citation = span['source_path']
-                if compact and '/_ledger/private/' in citation:
-                    citation = '_ledger/private/' + citation.split('/_ledger/private/', 1)[1]
-                quote = raw.decode('utf-8')
-                if compact:
-                    quote = re.split(r'(?<=[.!?])\s+', quote, maxsplit=1)[0]
-                    if len(quote) > 80:
-                        quote = quote[:80].rsplit(' ', 1)[0] or quote[:80]
-                return '- "' + quote + '" (' + citation + ':' + str(span['line_lo']) + ')'
-        except (OSError, UnicodeError, ValueError):
-            pass
-        return ''
+        quote = _live_quote(item, stat_cache)
+        if quote is None:
+            return ''
+        citation = span['source_path']
+        if compact and '/_ledger/private/' in citation:
+            citation = '_ledger/private/' + citation.split('/_ledger/private/', 1)[1]
+        if compact:
+            quote = re.split(r'(?<=[.!?])\s+', quote, maxsplit=1)[0]
+            if len(quote) > 80:
+                quote = quote[:80].rsplit(' ', 1)[0] or quote[:80]
+        author = f" [author: {item['authorship']}]" if item.get('authorship') else ''
+        return '- "' + quote + '" (' + citation + ':' + str(span['line_lo']) + ')' + author
     return item['quote'] + ' [eid:' + item['eid'] + ']'
 
 
@@ -637,6 +745,7 @@ def _render(card):
 
 
 def _atomic(path, content, *, durable=False):
+    import tempfile
     fd, name = tempfile.mkstemp(prefix='.' + path.name, dir=path.parent)
     try:
         with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as output:
@@ -655,42 +764,56 @@ def _index_item(rule):
     path = span['source_path']
     if '/_ledger/private/rules/' in path:
         path = path.split('/_ledger/private/rules/', 1)[1].removesuffix('.md')
-    elif '/_ledger/private/' in path:
-        path = '../' + path.split('/_ledger/private/', 1)[1].removesuffix('.md')
     else:
-        path = Path(path).stem
+        path = '../' + path.split('/_ledger/private/', 1)[1].removesuffix('.md')
     return path if span['line_lo'] == 7 else f"{path}:{span['line_lo']}"
 
 
-def _owner_entries(candidates, full):
-    return [dict(text=line, valid_from=rule.get('valid_from'), valid_until=rule.get('valid_until')) if n < full
-            else dict(item=_index_item(rule), valid_from=rule.get('valid_from'), valid_until=rule.get('valid_until'))
-            for n, (line, rule) in enumerate(candidates)]
+def _rule_text(quote):
+    return _RULE_LABEL.sub('', ' '.join(quote.split()), count=1)
 
 
-def _owner_fit(entries):
-    """The longest prefix of entries that fits the owner card, with "+N more" naming what was left out."""
-    def card(kept):
-        more = [dict(item=f'+{len(entries) - kept} more', valid_from=None, valid_until=None)] if kept < len(entries) else []
-        return entries[:kept] + more
-    low, high = 0, len(entries)
-    while low < high:
-        middle = (low + high + 1) // 2
-        low, high = (middle, high) if _fits(owner_card_text(card(middle)), OWNER_TOKENS) else (low, middle - 1)
-    return card(low)
+def _inline(quote):
+    """One owner rule as a single short line: no bullet or Rule: label, cut at a word near OWNER_INLINE_CHARS."""
+    text = _rule_text(quote)
+    if len(text) <= OWNER_INLINE_CHARS:
+        return text
+    return (text[:OWNER_INLINE_CHARS].rsplit(' ', 1)[0] or text[:OWNER_INLINE_CHARS]) + '...'
 
 
-def owner_card_text(entries):
-    """Full rule lines, then one index line naming every other rule by file:line."""
-    lines = [entry['text'] for entry in entries if 'text' in entry]
-    items = [entry['item'] for entry in entries if 'item' in entry]
-    if items:
-        lines.append(OWNER_INDEX + ', '.join(items))
-    return ''.join(line + '\n' for line in lines)
+def shouted(line):
+    """True when a rule line carries a hard directive in capitals (NEVER, ALWAYS, MUST, DO NOT, ONLY)."""
+    return bool(_SHOUTED.search(line))
 
 
-def materialize_views(store, views_dir, now=None, views=None):
-    views = views or resolve_streams(store, now)
+def _directive_rank(candidate):
+    """Sort key: explicit rules with a shouted directive, then the other standing rules, then learned style, then
+    decisions kept outside rules/; inside each group lines with a directive in any case come first. The sort is
+    stable, so newest first holds after that."""
+    rule, text = candidate[1], _inline(candidate[2])
+    standing = '/_ledger/private/rules/' in rule['spans'][0]['source_path']
+    style = rule['rule_key'].startswith('owner-memory:style-')
+    return (2 if style else 0 if shouted(text) else 1 if standing else 3, not shouted(text.upper()))
+
+
+def _owner_entries(candidates, full, *, all_lines=False):
+    """One card entry per rule: its full quoted line, or its name with a short inline text. Only the first
+    OWNER_DECISION_LINES decisions kept outside rules/ get inline text, so a long decision log cannot fill the card.
+    A rule kept outside the ledger has no name, so it always keeps its full line."""
+    entries, spare = [], OWNER_DECISION_LINES
+    for line, rule, quote in candidates:
+        path = rule['spans'][0]['source_path']
+        entry = dict(text=line) if full or '/_ledger/private/' not in path else dict(item=_index_item(rule))
+        standing = '/_ledger/private/rules/' in path
+        if 'item' in entry and (standing or all_lines or spare > 0):
+            entry['line'] = _rule_text(quote) if standing else _inline(quote)
+            spare -= not standing
+        entries.append(dict(entry, valid_from=rule.get('valid_from'), valid_until=rule.get('valid_until')))
+    return entries
+
+
+def materialize_views(store, views_dir, now=None, views=None, project_roots=None):
+    views = views or resolve_streams(store, now, project_roots=project_roots)
     global_rules = sorted(reversed(views['global_rules']), key=lambda r: r['timestamp'], reverse=True)
     standing = sorted((rule for rule in global_rules if rule['rule_key'].startswith('owner-memory:')),
                       key=lambda rule: rule['rule_key'].startswith('owner-memory:style-'))
@@ -710,30 +833,28 @@ def materialize_views(store, views_dir, now=None, views=None):
         global_card['slot_a'] = kept
         global_card['overflow_count'] = len(rules) - len(kept)
         global_card['spans'] = list({(span['source_path'], span['byte_lo'], span['byte_hi'], span['sha256']): span for rule in kept for span in rule.get('spans', [])}.values())
-    candidates, styles = [], []
+    candidates, seen = [], set()
     for rule in global_rules:
-        if not rule.get('spans'):
+        quote = _live_quote(rule) if rule.get('spans') else None
+        if quote is None:
             continue
-        line = render_evidence(rule, compact=True)
-        if not line:
+        span = rule['spans'][0]
+        path = span['source_path']
+        source = (path, span['byte_lo'], span['byte_hi'], rule.get('valid_from'), rule.get('valid_until'))
+        if source in seen:
             continue
-        intent = set(_words(rule['quote'])) - {'please', 'always', 'use', 'prefer'}
-        negative = bool(re.search(r"\b(?:never|not|no|(?:don|can|won|shouldn|mustn)['’]t|cannot)\b", rule['quote'], re.I))
-        style = rule['rule_key'].startswith('owner-memory:')
-        if style and any(negative == polarity and len(intent & old) / max(1, len(intent | old)) >= .6 for old, polarity in styles):
-            continue
-        if style:
-            styles.append((intent, negative))
-        candidates.append((line, rule))
-    must = max((n + 1 for n, (_, rule) in enumerate(candidates)
-                if not rule['rule_key'].startswith('owner-memory:style-')), default=0)
-    for full in range(min(len(candidates), OWNER_FULL_RULES), -1, -1):
-        entries = _owner_fit(_owner_entries(candidates, full))
-        if sum('text' in e or not e['item'].startswith('+') for e in entries) >= must:
-            break
-    else:
-        entries = _owner_fit(_owner_entries(candidates, min(len(candidates), 3)))
-    owner = owner_card_text(entries)
+        seen.add(source)
+        if '/_ledger/private/rules/' in path:
+            citation = '_ledger/private/rules/' + path.split('/_ledger/private/rules/', 1)[1]
+            line = owner_memory.owner_entry(quote, f"{citation}:{span['line_lo']}")['text']
+        else:
+            line = render_evidence(rule, compact=True)
+        candidates.append((line, rule, quote))
+    entries = _owner_entries(candidates, True)
+    if len(candidates) > OWNER_FULL_RULES or not _fits(owner_memory.owner_card_text(entries), OWNER_TOKENS):
+        newest = sorted(candidates, key=lambda candidate: candidate[1]['timestamp'], reverse=True)
+        entries = _owner_entries(sorted(newest, key=_directive_rank), False)
+    owner = owner_memory.owner_card_text(entries)
     consolidated = {rule['stream'] for rule in global_rules if rule['rule_key'].startswith(('owner-ledger:', 'owner-memory:'))}
     populated = [card for card in views['streams'].values() if card['sid'] not in consolidated or any(card[slot] for slot in ('slot_a', 'slot_b', 'slot_c', 'links'))]
     ordered = sorted(populated, key=lambda c: (bool(c['slot_a']), c['source_max_ts'], c['sid']), reverse=True)
@@ -777,11 +898,23 @@ def materialize_views(store, views_dir, now=None, views=None):
     for directory in (root, root / 'cards'):
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(directory, 0o700)
+    from . import session_brief
+    briefs = session_brief.build_briefs(store.db, now=_date(now) if now is not None else None)
+    briefs['roots'] = {path: project for project, path in (project_roots or {}).items() if path and project in briefs['projects']}
     outputs = {'streams.json': _json(views['streams']) + '\n', 'alias.json': _json(views['alias']) + '\n',
                'world-map.txt': world, 'owner-card-global.txt': owner}
+    if briefs['all']:
+        outputs[session_brief.BRIEF_FILE] = _json(briefs) + '\n'
+    else:
+        (root / session_brief.BRIEF_FILE).unlink(missing_ok=True)
     outputs.update({'cards/' + sid.replace(':', '_').replace('/', '_') + '.txt': text for sid, text in rendered.items()})
     if any(e['valid_from'] or e['valid_until'] for e in entries) or (root / OWNER_CARD).exists():
         _atomic(root / OWNER_CARD, _json(dict(entries=entries)) + '\n')
+    if OWNER_INDEX in owner:
+        all_entries = _owner_entries(candidates, False, all_lines=True)
+        _atomic(root / OWNER_ALL, _json([e for e in all_entries if 'item' in e]) + '\n')
+    else:
+        (root / OWNER_ALL).unlink(missing_ok=True)
     for name, content in outputs.items():
         if name != 'streams.json':
             _atomic(root / name, content)
@@ -802,27 +935,43 @@ def _checked_path(source_path, roots):
     return path if any(path.is_relative_to(root) for root in roots) else None
 
 
-def verify_card_spans(card, allowed_roots=None, deadline_ms=10.0, now=None, stat_cache=None):
-    """Fail closed on missing, changed, outside-root or unverified spans."""
+def _when(item):
+    """The item's time for choosing what to check first; a missing or unreadable one counts as the oldest."""
+    try:
+        return _date(item.get('timestamp'))
+    except (ValueError, TypeError, AttributeError, OverflowError):
+        return _date(None)
+
+
+def verify_card_spans(card, allowed_roots=None, deadline_ms=SAFETY_MS, now=None, stat_cache=None):
+    """Fail closed on missing, changed, outside-root or unverified spans. The newest are checked first, so running out
+    of time costs the oldest; the returned spans keep the card's order. Running out of time also sets 'late'."""
     result = dict(card)
     deadline = time.monotonic() + deadline_ms / 1000
     roots = [Path(root).resolve() for root in allowed_roots] if allowed_roots is not None else None
-    verified, invalid = [], []
-    for span in card.get('spans', []):
+    spans = card.get('spans', [])
+    stamps = {item['eid']: _when(item) for slot in ('slot_a', 'slot_b') for item in card.get(slot, [])}
+    reasons = {}
+    for index in sorted(range(len(spans)), key=lambda i: stamps.get(spans[i]['eid'], _date(None)), reverse=True):
+        span = spans[index]
         try:
             path = _checked_path(span['source_path'], roots)
             if path is None:
                 raise ValueError('outside allowed roots')
             if time.monotonic() >= deadline:
-                raise ValueError('verification deadline')
+                raise ValueError(LATE)
             if span['byte_hi'] < span['byte_lo']:
                 raise ValueError('invalid span range')
             if _span_bytes(path, span, deadline, stat_cache) is None:
                 raise ValueError('changed span')
-            verified.append(span)
         except (OSError, ValueError) as error:
-            invalid.append(dict(span, reason=str(error)))
+            reasons[index] = str(error)
+    verified = [span for index, span in enumerate(spans) if index not in reasons]
+    invalid = [dict(span, reason=reasons[index]) for index, span in enumerate(spans) if index in reasons]
     result.update(spans=verified, invalid_spans=invalid)
+    result.pop('late', None)
+    if LATE in reasons.values():
+        result['late'] = True
     invalid_eids = {span['eid'] for span in invalid}
     result['slot_a'] = [item for item in card.get('slot_a', []) if item['eid'] not in invalid_eids]
     result['slot_b'] = []
@@ -831,7 +980,10 @@ def verify_card_spans(card, allowed_roots=None, deadline_ms=10.0, now=None, stat
             continue
         if item.get('kind') == 'probe' and item.get('path'):
             path = _checked_path(item['path'], roots)
-            if time.monotonic() >= deadline or path is None or not _exists(path, str(item['path']), stat_cache):
+            if time.monotonic() >= deadline:
+                result['late'] = True
+                continue
+            if path is None or not _exists(path, str(item['path']), stat_cache):
                 continue
         result['slot_b'].append(item)
     age = int((_date(now or datetime.now(timezone.utc)) - _date(card['updated_at'])).total_seconds() // 60)
@@ -849,6 +1001,7 @@ def _normalized_status(value):
 
 def poll_github_repo_status(store, repos=(), *, runner=None, timeout=3.0, now=None):
     """Background-only optional gh probe. No credentials or network are required."""
+    import subprocess
     run = runner or subprocess.run
     timestamp = _stamp(now or datetime.now(timezone.utc))
     added = 0

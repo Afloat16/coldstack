@@ -157,11 +157,54 @@ def _write(path, data):
         os.fsync(out.fileno())
 
 
+class NotPrivate(ValueError):
+    """A store file or folder that is not the owner's own and private: a permissions problem, not damage."""
+
+
 def _check_private(path, directory=False):
     info = os.lstat(path)
     kind, mode = (stat.S_ISDIR, 0o700) if directory else (stat.S_ISREG, 0o600)
     if not kind(info.st_mode) or stat.S_IMODE(info.st_mode) != mode or info.st_uid != os.getuid():
-        raise ValueError(f"{Path(path).name} must be your own {'0700 folder' if directory else '0600 file'}")
+        raise NotPrivate(f"{Path(path).name} must be your own {'0700 folder' if directory else '0600 file'}")
+
+
+def store_problem(path, error):
+    """The fix for a store folder that failed _check_private: a file in the way needs another path, not chmod."""
+    import shlex
+
+    if os.path.lexists(path) and not os.path.isdir(path):
+        return f"{path} is a file, not a folder; pass a folder with --store"
+    return (f"{path}: {error} (run: chmod 700 {shlex.quote(str(path))}; for a store copied from elsewhere, fix every "
+            f"file at once with: chmod -R u=rwX,go= {shlex.quote(str(path))})")
+
+
+def trouble(store):
+    """Why the store's bundles cannot be served, in plain words with the command that fixes it, or None when every
+    live and previous revision loads (or there is no store). Slow: for messages after something failed."""
+    import shlex
+
+    root = Path(store).expanduser().absolute()
+    if not os.path.isdir(root):
+        return None
+    try:
+        _check_private(root, directory=True)
+        for home in sorted(root.iterdir()):
+            if not SLUG.fullmatch(home.name) or not os.path.lexists(home / "current.json"):
+                continue
+            try:
+                for revision in dict.fromkeys(r for r in _pointer(home).values() if r):
+                    load(root, home.name, revision)
+            except (NotPrivate, PermissionError):
+                raise
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                detail = str(error) if type(error) is ValueError else "a file in it cannot be read"
+                return (f"the memory bundle '{home.name}' in {root} is damaged ({detail}). Rebuild it from your "
+                        f"notes: coldmemory init /path/to/notes --id {home.name} --force")
+    except (NotPrivate, PermissionError) as error:
+        reason = str(error) if isinstance(error, NotPrivate) else f"{Path(error.filename or root).name} cannot be read"
+        return (f"{root} is not private to you ({reason}), so ColdMemory will not read it. Fix every file at once "
+                f"with: chmod -R u=rwX,go= {shlex.quote(str(root))}")
+    return None
 
 
 def _home(store, ident, create=False):
@@ -198,8 +241,12 @@ def _pointer(home):
 def _swap(home, active, previous):
     pending = home / ".current.new"
     pending.unlink(missing_ok=True)
-    _write(pending, encode({"active": active, "previous": previous}))
-    os.replace(pending, home / "current.json")
+    try:
+        _write(pending, encode({"active": active, "previous": previous}))
+        os.replace(pending, home / "current.json")
+    except BaseException:
+        pending.unlink(missing_ok=True)
+        raise
     _sync(home)
 
 
@@ -233,15 +280,21 @@ def check(path, weights=True):
     return sums
 
 
-def load(store, ident, revision=None, weights=False, *, trusted=None):
+def load(store, ident, revision=None, weights=False, *, trusted=None, scopes=None):
     home = _home(store, ident)
     revision = _hex(revision or _pointer(home)["active"])
     path = home / revision
-    sums = check(path, weights)
+    if scopes is None:
+        sums = check(path, weights)
+    else:
+        _check_private(path, directory=True)
+        _check_private(path / "memory.json")
     raw = (path / "memory.json").read_bytes()
     manifest = json.loads(raw)
     if not isinstance(manifest, dict):
         raise ValueError("invalid memory manifest")
+    if scopes is not None and manifest["scope"] not in scopes:
+        return None
     if trusted is not None:
         scope_keys.verify(manifest, trusted)
     if hashlib.sha256(raw).hexdigest() != revision or manifest["id"] != ident:
@@ -252,6 +305,8 @@ def load(store, ident, revision=None, weights=False, *, trusted=None):
         raise ValueError("unexpected manifest files")
     if trusted is not None and manifest["version"] != 2:
         raise ValueError("unsupported signed bundle version")
+    if scopes is not None:
+        sums = check(path, weights)
     if manifest["cartridge"]:
         cold = path / f"{ident}.cold"
         cartridge = (cold / "manifest.v2.json").read_bytes()
@@ -351,7 +406,9 @@ def list_bundles(store, scopes, *, trusted=None, cache=None):
             if stamp is not None and home.name in cache and cache[home.name][0] == stamp:
                 bundle = cache[home.name][1]
             else:
-                bundle = load(store, home.name, trusted=trusted)
+                bundle = load(store, home.name, trusted=trusted, scopes=scopes)
+                if bundle is None:
+                    continue
                 if cache is not None:
                     cache[home.name] = (stamp, bundle)
             if trusted is None and bundle.manifest["version"] == 2:
@@ -380,9 +437,21 @@ def _publish(home, manifest, files, cold=None):
         _write(stage / "SHA256SUMS", "".join(f"{sha256_file(stage / n)}  {n}\n" for n in names).encode())
         check(stage)
         _sync(stage)
-        if not (home / revision).exists():
-            os.rename(stage, home / revision)
+        target = home / revision
+        if not os.path.lexists(target):
+            os.rename(stage, target)
             _sync(home)
+        else:
+            try:
+                check(target)
+            except (OSError, ValueError):
+                doomed = Path(tempfile.mkdtemp(prefix=".replace-", dir=home))
+                try:
+                    os.rename(target, doomed / "old")
+                    os.rename(stage, target)
+                    _sync(home)
+                finally:
+                    shutil.rmtree(doomed, ignore_errors=True)
     finally:
         shutil.rmtree(stage, ignore_errors=True)
     return revision
@@ -395,8 +464,9 @@ def source_hashes(graph, sources):
 
 
 def _compile_bundle_locked(store, ident, sources, scope="private", *, sign_key=None, policy=None, allow_overwrite=True,
-                           verify=None, corpus=None):
-    """Build a revision while caller holds _locked(_home(store, ident, create=True))."""
+                           verify=None, corpus=None, training=False):
+    """Build a revision while caller holds _locked(_home(store, ident, create=True)).
+    train.jsonl and val.jsonl stay empty unless training is asked for."""
     home = _home(store, ident, create=True)
     if not allow_overwrite:
         existing_state = _pointer(home)
@@ -424,7 +494,7 @@ def _compile_bundle_locked(store, ident, sources, scope="private", *, sign_key=N
             outdated += 1
     if scope != "private" or policy is not None:
         check_release(corpus, approved, scope, policy)
-    train, val = compile_dataset(corpus, approved)
+    train, val = compile_dataset(corpus, approved) if training else ([], [])
     files = {"graph.json": encode(graph)}
     files |= {f"{name}.jsonl": b"".join(encode(row) + b"\n" for row in rows)
               for name, rows in (("train", train), ("val", val))}
@@ -444,7 +514,12 @@ def _compile_bundle_locked(store, ident, sources, scope="private", *, sign_key=N
     existed_before = (home / hashlib.sha256(encode(manifest)).hexdigest()).exists()
     revision = _publish(home, manifest, files)
     candidate = load(store, ident, revision)
-    state = _pointer(home)
+    try:
+        state, lost = _pointer(home), False
+    except NotPrivate:
+        raise
+    except ValueError:
+        state, lost = {"active": None, "previous": None}, True
     if verify is not None:
         try:
             verify(candidate, corpus)
@@ -454,15 +529,22 @@ def _compile_bundle_locked(store, ident, sources, scope="private", *, sign_key=N
 
                 shutil.rmtree(home / revision, ignore_errors=True)
             raise
-    live = load(store, ident) if state["active"] else None
+    try:
+        live = load(store, ident, state["active"]) if state["active"] else None
+    except NotPrivate:
+        raise
+    except (FileNotFoundError, ValueError, KeyError, TypeError):
+        live = None
     if state["active"] != revision and not (live and live.trained):
-        _swap(home, revision, state["active"])
-        _prune(home)
+        readable = live or state["active"] and _built_at(home / state["active"]) is not None
+        _swap(home, revision, state["active"] if readable else None)
+        if not lost:
+            _prune(home)
     return candidate
 
 
 def compile_bundle(store, ident, sources, scope="private", *, sign_key=None, policy=None, allow_overwrite=True,
-                   verify=None):
+                   verify=None, training=False):
     """Build a revision. It goes live at once unless that would replace live weights with none."""
     slug(scope)
     if scope != "private" and sign_key is None:
@@ -472,7 +554,7 @@ def compile_bundle(store, ident, sources, scope="private", *, sign_key=None, pol
         raise ValueError("the store must be outside every source folder")
     with _locked(home):
         return _compile_bundle_locked(store, ident, sources, scope, sign_key=sign_key, policy=policy,
-                                      allow_overwrite=allow_overwrite, verify=verify)
+                                      allow_overwrite=allow_overwrite, verify=verify, training=training)
 
 
 def attach(store, ident, revision, trained, key, creator, release="1.0.0", license=PRIVATE, *, scope_key=None):
@@ -559,8 +641,9 @@ def activate(store, ident, revision=None):
     return bundle
 
 
-def warm_index(bundle):
+def warm_index(bundle, corpus=None):
     """Build a live bundle's on-disk search index now, so the first hook or query after it goes live is fast.
+    With `corpus`, the refreshed notes the bundle was compiled from, they are not walked and linked a second time.
     Best effort: a bundle that cannot be indexed here is indexed by its first query instead."""
     from .verifier import Engine
 
@@ -568,22 +651,32 @@ def warm_index(bundle):
         engine = Engine(bundle)
         engine._hybrid = None
         try:
-            engine.refresh()
+            if corpus is None or not engine._index_changes(corpus) or any(s.kind == "repo" for s in bundle.sources):
+                engine.refresh()
         finally:
             engine.close()
     except Exception:
         pass
 
 
+def _built_at(path):
+    """When a revision was built, or None when its manifest is damaged or gone."""
+    try:
+        return json.loads((path / "memory.json").read_bytes())["built_at"]
+    except (FileNotFoundError, ValueError, KeyError, TypeError):
+        return None
+
+
 def _prune(home):
+    """Remove revisions older than the previous one, and damaged ones the pointer no longer names."""
     import shutil
 
-    built = {p.name: json.loads((p / "memory.json").read_bytes())["built_at"]
-             for p in home.iterdir() if HEX.fullmatch(p.name)}
-    cutoff = min(built[r] for r in _pointer(home).values() if r)
+    keep = {r for r in _pointer(home).values() if r}
+    built = {p.name: _built_at(p) for p in home.iterdir() if HEX.fullmatch(p.name)}
+    cutoff = min((built[r] for r in keep if built.get(r) is not None), default=None)
     pruned = []
     for name, when in built.items():
-        if when < cutoff:
+        if name not in keep and (when is None or cutoff is not None and when < cutoff):
             shutil.rmtree(home / name)
             pruned.append(name)
     if pruned:
@@ -601,11 +694,14 @@ def _read_queue(home):
     entries = {}
     try:
         _check_private(home / "queue.jsonl")
-        lines = (home / "queue.jsonl").read_text().splitlines()
+        lines = (home / "queue.jsonl").read_text(encoding="utf-8", errors="replace").splitlines()
     except FileNotFoundError:
         return []
     for line in lines:
-        row = json.loads(line)
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
         if "approve" in row:
             target = entries.get(row["approve"])
             if target is not None:
@@ -631,10 +727,16 @@ def _read_queue(home):
     return list(entries.values())
 
 
+def _torn(fd):
+    """True when an append-only log ends in a half-written line: a crash or a full disk cut its last write."""
+    size = os.fstat(fd).st_size
+    return bool(size) and os.pread(fd, 1, size - 1) != b"\n"
+
+
 def _append(home, row):
-    with open(os.open(home / "queue.jsonl", os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600), "ab") as out:
+    with open(os.open(home / "queue.jsonl", os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600), "ab") as out:
         _check_private(home / "queue.jsonl")
-        out.write(encode(row) + b"\n")
+        out.write((b"\n" if _torn(out.fileno()) else b"") + encode(row) + b"\n")
         out.flush()
         os.fsync(out.fileno())
 

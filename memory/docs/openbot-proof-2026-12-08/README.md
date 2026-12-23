@@ -3,7 +3,7 @@
 This folder provides:
 
 1. A **reproducible, zero-dependency ColdMemory check script** ([`reproduce.sh`](./reproduce.sh)) that runs on Python 3.11+ with 100% synthetic data (`Aurora Billing`) and keeps all files and hook state (`XDG_STATE_HOME`) inside a temporary directory deleted on exit.
-2. **Captured live receipts** ([`results.json`](./results.json) and [`openbot_hook_transcript.txt`](./openbot_hook_transcript.txt)) from running Stage-2 ColdMemory (`coldmemory-private main@a410c9c`) inside an OpenBot pre-turn hook fork (`local-demo/coldmemory-preturn-hook@97b5ff32e`, based on `nightly-labs/openbot@7c3a9f4f6`).
+2. **Captured live receipts** ([`results.json`](./results.json) and [`openbot_hook_transcript.txt`](./openbot_hook_transcript.txt)) from running Stage-2 ColdMemory (`pre-release build a410c9c`) inside an OpenBot pre-turn hook fork (`local-demo/coldmemory-preturn-hook@97b5ff32e`, based on `nightly-labs/openbot@7c3a9f4f6`).
 
 All token figures below are **estimated tokens** computed by `coldmemory.push.tokens` (character/word heuristic) or `ceil(chars / 4)`.
 
@@ -12,7 +12,7 @@ All token figures below are **estimated tokens** computed by `coldmemory.push.to
 | Layer | Revision | What it verifies |
 |---|---|---|
 | **Public repo (`ColdStack-dev/coldstack` `v0.6.0`)** | Current checkout | `COLDMEMORY_FORCE_REPO=1 bash memory/docs/openbot-proof-2026-12-08/reproduce.sh` runs 50-note synthetic Obsidian vault `coldmemory init` (asserts 50 indexed notes), OpenBot `PreTurn` / `UserPromptSubmit` JSON contract, live `file:line` citation, controlled instant `rm` forget (deleted `aurora-billing.md` disappears while control `billing-control.md` stays present in parsed JSON), 3,520-thread single-file ledger estimated token baseline, and timed `50 ms` / `100 ms` cold CLI hook budgets. |
-| **Stage-2 ColdMemory (slated for `v0.7.0`)** | `coldmemory-private main@a410c9c` | `bash memory/docs/openbot-proof-2026-12-08/reproduce.sh` (when Stage-2 modules are installed, or via `COLDMEMORY_PYTHON=/path/to/python`) additionally verifies `.obsidian/` auto-detect, `3,520` SQL-verified distinct agent `thread_id`s, `0o600` SQLite `archive_fts` (FTS5 virtual table) cold archive, all 30/30 dusty wake runs ranking `aurora-billing` first with `Aurora Billing.md:6`, a 500-cycle post-compaction routing soak (per-cycle `EventStore.checkpoint` + native `materialize_views` with no manual owner-card rewrite + `load_views` + `post_compact` route), and `50 ms` / `100 ms` `fast_hook.py -> WatchSocket` vs `--local-unsigned` cold CLI subprocess benchmarks (after a 5 s cold CLI sanity recall). |
+| **Stage-2 ColdMemory (slated for `v0.7.0`)** | `pre-release build a410c9c` | `bash memory/docs/openbot-proof-2026-12-08/reproduce.sh` (when Stage-2 modules are installed, or via `COLDMEMORY_PYTHON=/path/to/python`) additionally verifies `.obsidian/` auto-detect, `3,520` SQL-verified distinct agent `thread_id`s, `0o600` SQLite `archive_fts` (FTS5 virtual table) cold archive, all 30/30 dusty wake runs ranking `aurora-billing` first with `Aurora Billing.md:6`, a 500-cycle post-compaction routing soak (per-cycle `EventStore.checkpoint` + native `materialize_views` with no manual owner-card rewrite + `load_views` + `post_compact` route), and `50 ms` / `100 ms` `fast_hook.py -> WatchSocket` vs `--local-unsigned` cold CLI subprocess benchmarks (after a 5 s cold CLI sanity recall). |
 | **OpenBot `AgentService` + `preTurnContext` fork** | `local-demo/coldmemory-preturn-hook@97b5ff32e` (base `nightly-labs/openbot@7c3a9f4f6`) | Executed via OpenBot's TypeScript harness `scripts/stage3-coldmemory-openbot-proof.ts` against a fake Codex app-server (zero network). Its sanitized outputs are captured in [`results.json`](./results.json) and [`openbot_hook_transcript.txt`](./openbot_hook_transcript.txt), proving untrusted `<openbot_preturn_context>` framing and raw user prompt preservation. |
 
 ## Captured Stage-3 OpenBot + Stage-2 ColdMemory results
@@ -40,6 +40,8 @@ Every figure below matches [`results.json`](./results.json) and [`openbot_hook_t
 | **Giant Single `.md` Ledger (same 3,520 threads)** | None | **`142,272`** (`602.8x` larger than Turn-1 router) | Full context prefill every turn | N/A (not a hook) | N/A (not a hook) | Manual hand-editing required |
 
 ## Reproduce the ColdMemory checks yourself
+
+**Known issue (checked 2026-12-16 on `v0.7.2`):** `reproduce.sh` stops at the 500-cycle soak with `Soak mismatch: rules=500, active=0`. After each compaction the packet still carries all 3 owner rules, but it no longer carries the active `harbor-billing` decision. The soak and hook figures above came from the pre-release build and have not been reproduced on `v0.7.2`.
 
 Requirements: `bash` and `python3` (Python 3.11+). Zero pip installs, zero API keys, zero network calls. Python bytecode writes are disabled (`-B` / `PYTHONDONTWRITEBYTECODE=1`), and all files and hook state (`XDG_STATE_HOME`) are isolated inside `mktemp -d` and deleted automatically on exit.
 

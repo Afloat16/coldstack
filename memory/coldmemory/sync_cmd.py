@@ -2,6 +2,7 @@
 
 import json
 import os
+import stat
 import sys
 import time
 from pathlib import Path
@@ -9,6 +10,7 @@ from pathlib import Path
 from . import __version__, ingest, init_cmd, ledger, wiki_preset
 from . import cartridge_spec as spec
 from . import sessions as sessions_mod
+from .disk_index import indexed_corpus
 
 
 def _resolved_str(path):
@@ -50,6 +52,40 @@ def _has_retained_signed_or_trained(store_path, bid):
     return False
 
 
+def _unchanged_notes_from_index(store_path, bundle, changed):
+    """Note count when the bundle's verified search index shows it unchanged, else None. Only files whose
+    stat signature (mtime, ctime, size, inode) differs from the index are read again, so a metadata-only
+    change costs a few reads and no process pool. Return changed notes to the caller for reuse on a fresh walk."""
+    from .verifier import Engine
+
+    compiled = {key: entry["sha256"] for key, entry in bundle.graph.items()}
+    engine = None
+    try:
+        if not all(stat.S_ISDIR(os.lstat(src.root).st_mode) for src in bundle.sources):
+            return None
+        engine = Engine(bundle)
+        corpus = engine.corpus
+        if engine._disk_index is None:
+            return None
+        corpus.walked = None
+        corpus.refresh()
+        changed.update(corpus._overrides)
+        if not corpus.notes or corpus.has_unindexed_changes() or corpus._removed:
+            return None
+        indexed = engine._disk_index.cached_signatures()
+        if indexed is None:
+            unchanged = init_cmd._bundle_unchanged(store_path, bundle, corpus)
+        else:
+            unchanged = ({key: sha for key, (_, sha) in indexed.items()} == compiled
+                         and init_cmd._queue_unchanged(store_path, bundle, corpus.notes))
+        return len(corpus.notes) if unchanged else None
+    except Exception:
+        return None
+    finally:
+        if engine is not None:
+            engine.close()
+
+
 def _discover_bundle_ids(store_path, requested_id=None):
     if requested_id:
         ident = spec.slug(requested_id)
@@ -72,8 +108,11 @@ def _count_decisions(store_path):
     return len(ledger.load(ledger.book(store_path, "private")))
 
 
-def sync_store(args, *, home=None, env=None):
-    """Run one incremental sync pass and return (payload, exit_code) without writing output."""
+def sync_store(args, *, home=None, env=None, corpora=None):
+    """Run one incremental sync pass and return (payload, exit_code) without writing output.
+
+    A caller that syncs again passes the same corpora dict each time: the parsed notes stay in it, so the next pass
+    reads only the files whose stat changed."""
     started = time.perf_counter()
     env = os.environ if env is None else env
     home_dir = Path.home() if home is None else Path(home)
@@ -171,7 +210,18 @@ def sync_store(args, *, home=None, env=None):
                 if _has_retained_signed_or_trained(store_path, bid):
                     results.append({"id": bid, "status": "skipped_retained_signed_or_trained"})
                     continue
-                corpus = ingest.Corpus(live.sources)
+                corpus = corpora.get(bid) if corpora is not None else None
+                if corpus is None or corpus.sources != live.sources:
+                    changed = {}
+                    notes = _unchanged_notes_from_index(store_path, live, changed)
+                    if notes is not None:
+                        results.append({"id": bid, "status": "unchanged", "revision": live.revision, "notes": notes})
+                        continue
+                    corpus = indexed_corpus(live)
+                    corpus.parsed.update(changed)
+                    if corpora is not None:
+                        corpora[bid] = corpus
+                corpus.walked = None
                 corpus.refresh()
                 if not corpus.notes:
                     results.append({
@@ -191,7 +241,7 @@ def sync_store(args, *, home=None, env=None):
                     })
                     continue
                 updated = spec._compile_bundle_locked(store_path, bid, live.sources, "private", corpus=corpus)
-                spec.warm_index(updated)
+                spec.warm_index(updated, corpus)
                 results.append({
                     "id": bid,
                     "status": "updated",

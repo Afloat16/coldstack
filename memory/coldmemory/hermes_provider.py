@@ -117,7 +117,7 @@ class ColdMemoryProvider:
         return json.dumps({"result": result["content"][0]["text"], "error": result["isError"]})
 
     def get_config_schema(self):
-        from .init_cmd import default_store
+        from .active_store import default_store
 
         return [{"key": "store", "description": "Existing ColdMemory store folder (run coldmemory init first)",
                  "required": True, "default": self.store or str(default_store()), "env_var": "COLDMEMORY_STORE"},

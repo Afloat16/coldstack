@@ -34,20 +34,25 @@ import zlib
 from .ingest import (
     PARSER,
     STALE,
+    Corpus,
     Note,
     Refused,
     Source,
     StaleNoteRead,
     _NOTION_ID,
     _listed,
+    _lstat,
     check_rel,
+    decode_text,
     frontmatter,
     parse_note,
     read_bytes,
+    resolve_text,
 )
 from .redact import MARK, scrub
+from .workers import effective_cpu_count
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 BIN_MAGIC = b"CMIDX001"
 BIN_HEADER_FMT = "<8s16sQQQQQQQQQQQQ"
 BIN_HEADER_SIZE = struct.calcsize(BIN_HEADER_FMT)
@@ -57,6 +62,10 @@ LINES_LRU_SIZE = 64
 LINES_LRU_MAX_BYTES = 4 * 1024 * 1024
 STREAM_THRESHOLD = 2000
 RUN_FLUSH_NOTES = 8192
+MAX_DRIFT = 1.1
+_GONE = 0xFFFFFFFF
+_GONE_BYTES = b"\xff" * 4
+_FLOAT64 = struct.Struct("<d")
 _REQUIRED_TABLES = (
     "meta",
     "terms",
@@ -70,7 +79,7 @@ _REQUIRED_TABLES = (
 )
 _REQUIRED_TABLE_PROBES = (
     "SELECT k, v FROM meta LIMIT 1",
-    "SELECT term, df, sec_off, note_df, note_off, ceil_cnt, ceil_off, ceil_max FROM terms LIMIT 1",
+    "SELECT term, df, sec_off, note_df, note_off, ceil_cnt, ceil_off, ceil_max, ceil_ratio FROM terms LIMIT 1",
     "SELECT first_char, term_len, trigram, terms_blob FROM trigrams LIMIT 1",
     "SELECT note_id, key, source_idx, rel, sha256, mtime_ns, ctime_ns, size, ino, title, body_start, line_count, status, date, dangling, meta_blob FROM notes LIMIT 1",
     "SELECT phrase, note_ids FROM lg_names LIMIT 1",
@@ -93,6 +102,8 @@ _REQUIRED_META_KEYS = (
     "n_note_terms",
     "average",
     "avg_note",
+    "ceil_average",
+    "ceil_avg_note",
     "lg_max_name",
     "walked_at",
     "has_bundle_graph",
@@ -143,10 +154,6 @@ class IndexInvalid(ValueError):
 
 def _words(text):
     return _WORDS.findall(text.casefold())
-
-
-def _align8(value):
-    return (value + 7) & ~7
 
 
 def _compress_blob(raw):
@@ -460,6 +467,7 @@ class LazyNote(Note):
         self._cached_lines = None
         self._line_loader = line_loader
         self._line_count = line_count
+        self.stored = None
         super().__init__(*args, **kwargs)
 
     @property
@@ -507,7 +515,7 @@ class NoteLinesCache:
             raise StaleNoteRead(note.key) from None
         if hashlib.sha256(data).hexdigest() != note.sha256:
             raise StaleNoteRead(note.key)
-        lines = scrub(data.decode("utf-8-sig", "replace").replace("\r\n", "\n")).split("\n")
+        lines = scrub(decode_text(data)).split("\n")
         est_bytes = len(data) + len(lines) * 64 + 256
         if est_bytes > self.max_bytes:
             return lines
@@ -903,6 +911,10 @@ class DiskIndex:
         self.sources = list(sources)
         self.average = float(meta["average"])
         self.avg_note = float(meta["avg_note"])
+        self.ceil_average = float(meta["ceil_average"])
+        self.ceil_avg_note = float(meta["ceil_avg_note"])
+        if not (self.ceil_average > 0 and self.ceil_avg_note > 0):
+            raise IndexInvalid("ceiling averages must be positive")
         self.min_date_ord = int(meta["min_date_ord"]) if meta.get("min_date_ord") else None
         self.max_date_ord = int(meta["max_date_ord"]) if meta.get("max_date_ord") else None
         self.max_date_str = meta.get("max_date_str") or None
@@ -1238,7 +1250,7 @@ class DiskIndex:
     def _validate_term_row(row):
         if row is None:
             return None
-        df, sec_off, note_df, note_off, ceil_cnt, ceil_off, ceil_max = row
+        df, sec_off, note_df, note_off, ceil_cnt, ceil_off, ceil_max, ceil_ratio = row
         if (
             type(df) is not int
             or type(sec_off) is not int
@@ -1249,6 +1261,8 @@ class DiskIndex:
             or isinstance(ceil_max, bool)
             or not isinstance(ceil_max, (int, float))
             or not math.isfinite(ceil_max)
+            or not isinstance(ceil_ratio, (int, float))
+            or not 0 <= ceil_ratio < math.inf
         ):
             raise IndexInvalid("corrupt term row field types in terms table")
         return row
@@ -1291,7 +1305,7 @@ class DiskIndex:
                 return val
             row = self._validate_term_row(
                 self._con.execute(
-                    "SELECT df, sec_off, note_df, note_off, ceil_cnt, ceil_off, ceil_max "
+                    "SELECT df, sec_off, note_df, note_off, ceil_cnt, ceil_off, ceil_max, ceil_ratio "
                     "FROM terms WHERE term = ?",
                     (term,),
                 ).fetchone()
@@ -1320,7 +1334,7 @@ class DiskIndex:
                 chunk = missing[start : start + 900]
                 placeholders = ",".join("?" * len(chunk))
                 rows = self._con.execute(
-                    f"SELECT term, df, sec_off, note_df, note_off, ceil_cnt, ceil_off, ceil_max "
+                    f"SELECT term, df, sec_off, note_df, note_off, ceil_cnt, ceil_off, ceil_max, ceil_ratio "
                     f"FROM terms WHERE term IN ({placeholders})",
                     chunk,
                 ).fetchall()
@@ -1360,6 +1374,25 @@ class DiskIndex:
                 rows = self._con.execute(
                     f"SELECT key FROM notes WHERE note_id IN ({','.join('?' * len(part))})", part).fetchall()
             yield from (key for (key,) in rows)
+
+    def notes_with(self, wanted, limit, some=False):
+        """The keys of the notes that hold every term; when more than limit do, none, or with some the first limit. Keys
+        are read only for the notes returned."""
+        rows = [self.term_row(term) for term in set(wanted)]
+        if not rows or not all(row is not None and row[2] for row in rows):
+            return []
+        common = None
+        for row in sorted(rows, key=lambda row: row[2]):
+            numbers = self._uint32_pair(row[3], row[2])[0]
+            common = set(numbers) if common is None else common.intersection(numbers)
+            if not common:
+                return []
+        if len(common) > limit:
+            if not some:
+                return []
+            common = sorted(common)[:limit]
+        with self._lock:
+            return list(self._batch_keys_locked(common).values())
 
     def iter_terms(self):
         with self._lock:
@@ -2047,6 +2080,9 @@ class DiskIndex:
 
         def resolve(src_label, rel, key, target):
             kind, value = target
+            if kind == "text":
+                return resolve_text(value, lambda name: local[(src_label, name)] or (
+                    everywhere[name] if len(everywhere[name]) == 1 else ()), key)
             if kind == "path":
                 value = posixpath.normpath(posixpath.join(posixpath.dirname(rel), value.partition("#")[0]))
                 dst = f"{src_label}/{value}"
@@ -2151,6 +2187,41 @@ class DiskIndex:
             dict(extra_backlinks),
             dict(drop_backlinks),
         )
+
+    def carried_notes(self):
+        """{key: LazyNote} for every indexed note, so a Corpus re-reads only the files that changed since.
+        Edges are left empty: Corpus._link() resolves them again over the live notes."""
+        notes = {}
+        with self._lock:
+            rows = self._con.execute(
+                "SELECT note_id, key, source_idx, rel, sha256, mtime_ns, ctime_ns, size, ino, "
+                "title, body_start, line_count, status, date, meta_blob FROM notes"
+            ).fetchall()
+        for nid, key, s_idx, rel, sha, mt, ct, sz, ino, title, body_start, line_count, status, date, blob in rows:
+            if type(s_idx) is not int or not (0 <= s_idx < len(self.sources)):
+                raise IndexInvalid(f"corrupt source_idx in notes table: {s_idx!r}")
+            meta = self._validate_meta_tuple(_decode_json_blob(blob))
+            note = notes[key] = LazyNote(
+                key=key, source=self.sources[s_idx], rel=rel, sha256=sha, signature=(mt, ct, sz, ino), lines=None,
+                title=title, body_start=body_start, sections=self._sections_for_note_id(nid, line_count),
+                tags=meta[0], aliases=meta[1], status=status, raw_links=[tuple(t) for t in meta[5]],
+                raw_newer=[tuple(t) for t in meta[6]], raw_older=[tuple(t) for t in meta[7]], date=date,
+                line_count=line_count, line_loader=self.lines_cache.get)
+            note.stored = blob, (meta[2], meta[3], meta[4])
+        return notes
+
+    def verify_bin(self):
+        """Raise unless the binary file still has the bytes its build wrote. An update copies from it, so damage
+        a full build would have healed must not be carried into the next index."""
+        if self.meta.get("bin_crc32") != str(zlib.crc32(self._mv)):
+            raise IndexInvalid("binary index checksum mismatch")
+
+    def note_size(self, note_id):
+        """The note's term count, read back from its stored length norm."""
+        size = (self.note_norm[note_id] / 1.2 - 0.25) / 0.75 * self.avg_note
+        if not math.isfinite(size) or abs(size - round(size)) > 1e-3:
+            raise IndexInvalid(f"corrupt length norm for note_id {note_id}")
+        return round(size)
 
     def iter_keys(self):
         with self._lock:
@@ -2375,6 +2446,57 @@ class DiskIndex:
 
 
 
+def open_index(bundle):
+    """Open a bundle's existing valid index, or return None without building one."""
+    try:
+        folder, is_temp = resolve_index_dir(bundle)
+        if is_temp:
+            import shutil
+
+            shutil.rmtree(folder, ignore_errors=True)
+            return None
+        sql_path, bin_path = index_paths(folder, bundle)
+        if not (sql_path.exists() or sql_path.is_symlink()) or not (bin_path.exists() or bin_path.is_symlink()):
+            return None
+        return DiskIndex.open(sql_path, bin_path, bundle)
+    except (FileNotFoundError, IndexInvalid, Refused, OSError):
+        return None
+
+
+def open_sibling_index(bundle):
+    """Open the index of the active or previous revision of the same unsigned bundle and sources, or return None."""
+    from . import cartridge_spec
+
+    home = bundle.path.parent
+    try:
+        for revision in cartridge_spec._pointer(home).values():
+            if revision not in (None, bundle.revision):
+                other = cartridge_spec.load(home.parent, bundle.id, revision)
+                if other.manifest["version"] == 1 and other.sources == bundle.sources and (index := open_index(other)):
+                    return index
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
+def indexed_corpus(bundle):
+    """A Corpus over a bundle's sources whose refresh() reads only files its index does not hold as they are now."""
+    try:
+        index = open_index(bundle)
+    except RuntimeError:
+        return Corpus(bundle.sources)
+    if index is None:
+        return Corpus(bundle.sources)
+    try:
+        corpus = Corpus(bundle.sources, load_cache=False)
+        corpus.parsed = index.carried_notes()
+        return corpus
+    except (IndexInvalid, sqlite3.Error):
+        return Corpus(bundle.sources)
+    finally:
+        index.close()
+
+
 def _create_schema(con):
     con.executescript(
         """
@@ -2394,7 +2516,8 @@ def _create_schema(con):
             note_off INTEGER NOT NULL,
             ceil_cnt INTEGER NOT NULL,
             ceil_off INTEGER NOT NULL,
-            ceil_max REAL NOT NULL
+            ceil_max REAL NOT NULL,
+            ceil_ratio REAL NOT NULL
         ) WITHOUT ROWID;
         CREATE TABLE trigrams (
             first_char TEXT NOT NULL,
@@ -2529,6 +2652,26 @@ def _create_private_temp(folder, prefix):
     fd, name = tempfile.mkstemp(prefix=prefix, dir=folder)
     os.fchmod(fd, 0o600)
     return fd, Path(name)
+
+
+def _publish_pair(tmp_sql, tmp_bin, sqlite_path, bin_path, bundle):
+    _fsync_file(tmp_sql)
+    with _publish_lock(sqlite_path.parent):
+        os.replace(tmp_bin, bin_path)
+        os.replace(tmp_sql, sqlite_path)
+        _prune_stale_indexes(
+            sqlite_path.parent,
+            bundle.path.parent,
+            keep_names=(sqlite_path.name, bin_path.name),
+            keep_rev_tags=_live_revisions_for_bundle(bundle.path),
+            current_rev_tag=_rev_tag(bundle.revision),
+        )
+        _fsync_dir(sqlite_path.parent)
+
+
+def _crc32(path):
+    with open(path, "rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        return str(zlib.crc32(data))
 
 
 def build_disk_index_in_memory(
@@ -2784,6 +2927,7 @@ def build_disk_index_in_memory(
                         c_nums, c_shares, ceil_max = _compute_ceiling_arrays(
                             d_arr, c_arr, owners, norm, n_arr, nc_arr, note_norm, idf_val, note_idf_val, note_blend
                         )
+                        ceil_ratio = note_idf_val / (idf_val or 1.0)
                         ceil_cnt = len(c_nums)
                         ceil_rel = _pad8(bf) - postings_off
                         bf.write(c_shares.tobytes())
@@ -2791,13 +2935,13 @@ def build_disk_index_in_memory(
                     else:
                         ceil_cnt = 0
                         ceil_rel = 0
-                        ceil_max = 0.0
+                        ceil_max = ceil_ratio = 0.0
 
                     term_rows.append(
-                        (term, df, sec_rel, note_df, note_rel, ceil_cnt, ceil_rel, ceil_max)
+                        (term, df, sec_rel, note_df, note_rel, ceil_cnt, ceil_rel, ceil_max, ceil_ratio)
                     )
                     if len(term_rows) >= 10000:
-                        con.executemany("INSERT INTO terms VALUES (?,?,?,?,?,?,?,?)", term_rows)
+                        con.executemany("INSERT INTO terms VALUES (?,?,?,?,?,?,?,?,?)", term_rows)
                         term_rows.clear()
 
                     if df > 0 and len(term) >= 5 and term.isalpha():
@@ -2810,7 +2954,7 @@ def build_disk_index_in_memory(
                             tri_buckets[(fc, tl, term[i : i + 3])].append(term)
 
                 if term_rows:
-                    con.executemany("INSERT INTO terms VALUES (?,?,?,?,?,?,?,?)", term_rows)
+                    con.executemany("INSERT INTO terms VALUES (?,?,?,?,?,?,?,?,?)", term_rows)
                 _flush_trigrams(con, tri_buckets)
 
                 postings_len = bf.tell() - postings_off
@@ -2840,6 +2984,7 @@ def build_disk_index_in_memory(
             meta_rows = [
                 ("schema_version", str(SCHEMA_VERSION)),
                 ("pair_id", pair_id.hex()),
+                ("bin_crc32", _crc32(tmp_bin)),
                 ("parser_hash", INDEX_CODE_HASH),
                 ("bundle_id", bundle.id),
                 ("bundle_revision", bundle.revision),
@@ -2854,6 +2999,8 @@ def build_disk_index_in_memory(
                 ("n_note_terms", str(n_note_terms)),
                 ("average", repr(average)),
                 ("avg_note", repr(avg_note)),
+                ("ceil_average", repr(average)),
+                ("ceil_avg_note", repr(avg_note)),
                 ("min_date_ord", "" if min_date_ord is None else str(min_date_ord)),
                 ("max_date_ord", "" if max_date_ord is None else str(max_date_ord)),
                 ("max_date_str", max_date_str),
@@ -2867,19 +3014,7 @@ def build_disk_index_in_memory(
         finally:
             con.close()
 
-        _fsync_file(tmp_sql)
-        with _publish_lock(folder):
-            os.replace(tmp_bin, bin_path)
-            os.replace(tmp_sql, sqlite_path)
-            keep_revs = _live_revisions_for_bundle(bundle.path)
-            _prune_stale_indexes(
-                folder,
-                bundle.path.parent,
-                keep_names=(sqlite_path.name, bin_path.name),
-                keep_rev_tags=keep_revs,
-                current_rev_tag=_rev_tag(bundle.revision),
-            )
-            _fsync_dir(folder)
+        _publish_pair(tmp_sql, tmp_bin, sqlite_path, bin_path, bundle)
     except BaseException:
         if bin_fd >= 0:
             os.close(bin_fd)
@@ -2893,21 +3028,350 @@ def build_disk_index_in_memory(
 
 
 
-def _worker_parse_and_tokenize(item):
-    """Run in worker process: read, parse, tokenize, extract LinkGraph labels, discard lines immediately."""
-    from .ingest import Corpus
+def _length_norm(size, average):
+    return 1.2 * (0.25 + 0.75 * (size / average))
+
+
+def _uint32s(view):
+    return array("I", bytes(view))
+
+
+def _moved(ids, where):
+    return array("I", map(where.__getitem__, ids))
+
+
+def _gone_at(ids):
+    """Positions of _GONE in an id array, last first, so they can be deleted in that order."""
+    raw, found = ids.tobytes(), []
+    at = raw.find(_GONE_BYTES)
+    while at >= 0:
+        if at % 4 == 0:
+            found.append(at // 4)
+        at = raw.find(_GONE_BYTES, at + 1)
+    return found[::-1]
+
+
+def _change_trigrams(con, added, removed):
+    """Change only the typo-lookup buckets that gained or lost a word."""
+    gained, touched = defaultdict(list), set()
+    for words in (added, removed):
+        for word in words:
+            for i in range(len(word) - 2):
+                bucket = word[0], len(word), word[i : i + 3]
+                touched.add(bucket)
+                if words is added:
+                    gained[bucket].append(word)
+    where = "WHERE first_char = ? AND term_len = ? AND trigram = ?"
+    for bucket in touched:
+        row = con.execute(f"SELECT terms_blob FROM trigrams {where}", bucket).fetchone()
+        kept = [w for w in _decode_utf8(_decompress_blob(row[0])).split("\n") if w not in removed] if row else []
+        con.execute(f"DELETE FROM trigrams {where}", bucket)
+        if words := sorted(kept + gained[bucket]):
+            con.execute("INSERT INTO trigrams VALUES (?,?,?,?)",
+                        (*bucket, _compress_blob("\n".join(words).encode("utf-8"))))
+
+
+def _change_phrases(con, table, where, fresh):
+    """Move a LinkGraph table to the new note ids and the changed notes' phrases. Returns its phrases."""
+    rows = []
+    for phrase, blob in con.execute(f"SELECT phrase, note_ids FROM {table}").fetchall():
+        ids = _moved(_uint32s(blob), where)
+        for at in _gone_at(ids):
+            del ids[at]
+        if phrase in fresh:
+            ids = array("I", sorted([*ids, *fresh.pop(phrase)]))
+        if ids:
+            rows.append((phrase, ids.tobytes()))
+    rows += [(phrase, array("I", ids).tobytes()) for phrase, ids in fresh.items()]
+    con.execute(f"DELETE FROM {table}")
+    con.executemany(f"INSERT INTO {table} VALUES (?,?)", rows)
+    return [phrase for phrase, _ in rows]
+
+
+def update_disk_index(sqlite_path, bin_path, bundle, corpus, base, parse_iso_date_fn, note_blend):
+    """Build the pair for `corpus` from `base`, an open index over the same sources, tokenizing only the notes whose
+    bytes `base` does not hold. Returns False when the vault drifted too far from the last full build.
+
+    Notes get the ids a full build gives them, and postings, lengths, averages and links come out equal to it.
+    Ceilings are the one exception: each is an upper bound that moves with the averages, so kept ones stay as the last
+    full build wrote them (ceil_average, ceil_avg_note, ceil_ratio) and Engine._ceiling_slack widens them at query time.
+    `base` is only read. It stays the live index until the new pair is published."""
+    sqlite_path, bin_path = Path(sqlite_path), Path(bin_path)
+    folder = _ensure_owner_dir(sqlite_path.parent)
+    base.verify_bin()
+    source_idx = {(s.kind, s.label, s.root): idx for idx, s in enumerate(bundle.sources)}
+    place = {key: source_idx[n.source.kind, n.source.label, n.source.root] for key, n in corpus.notes.items()}
+    keys = sorted(corpus.notes, key=lambda k: (place[k], _canonical_rel_key(corpus.notes[k].source.kind, corpus.notes[k].rel)))
+    held = {key: (nid, sha) for key, nid, sha in base._con.execute("SELECT key, note_id, sha256 FROM notes")}
+
+    plan = []
+    for key in keys:
+        note = corpus.notes[key]
+        old_id, sha = held.get(key, (None, None))
+        if sha != note.sha256:
+            plan.append(note)
+        elif plan and type(plan[-1]) is list and plan[-1][1] == old_id:
+            plan[-1][1] += 1
+        else:
+            plan.append([old_id, old_id + 1])
+
+    note_at, doc_at = [_GONE] * base.n_notes, [_GONE] * base.n_docs
+    spans, doc_meta, owners, date_ords = array("I"), array("I"), array("I"), array("I")
+    doc_sizes, note_sizes, headings = array("I"), array("I"), bytearray()
+    fresh_docs, fresh_notes = defaultdict(list), defaultdict(list)
+    fresh_names, fresh_members, fresh_labels = defaultdict(list), defaultdict(list), []
+    for step in plan:
+        number, doc = len(note_sizes), len(owners)
+        if type(step) is list:
+            first, end = step
+            start, stop = base._spans[first], base._spans[end]
+            note_at[first:end] = range(number, number + end - first)
+            doc_at[start:stop] = range(doc, doc + stop - start)
+            spans.extend([s - start + doc for s in base._spans[first:end]])
+            date_ords.extend(_uint32s(base.date_ords[first:end]))
+            note_sizes.extend([base.note_size(n) for n in range(first, end)])
+            rows = _uint32s(base._doc_meta[start * DOC_META_STRIDE : stop * DOC_META_STRIDE])
+            owners.extend(_moved(rows[0::DOC_META_STRIDE], note_at))
+            if rows:
+                begin, finish = rows[4], rows[-2] + rows[-1]
+                rows[0::DOC_META_STRIDE] = owners[doc:]
+                rows[4::DOC_META_STRIDE] = array("I", [at - begin + len(headings) for at in rows[4::DOC_META_STRIDE]])
+                headings += base._headings[begin:finish]
+            doc_sizes.extend(rows[3::DOC_META_STRIDE])
+            doc_meta.extend(rows)
+            continue
+        phrases, names, sections, note_counts = _note_entries(step)
+        spans.append(doc)
+        for begin, heading, end, size, items in sections:
+            raw = heading.encode("utf-8")
+            doc_meta.extend((number, begin, end, size, len(headings), len(raw)))
+            headings += raw
+            for term, count in items:
+                fresh_docs[term].append((len(owners), count))
+            owners.append(number)
+            doc_sizes.append(size)
+        for term, count in note_counts.items():
+            fresh_notes[term].append((number, count))
+        note_sizes.append(note_counts.total())
+        day = parse_iso_date_fn(step.date) if step.date else None
+        date_ords.append(day.toordinal() if day else 0)
+        for phrase in phrases:
+            fresh_members[phrase].append(number)
+        for phrase in names:
+            fresh_names[phrase].append(number)
+        if phrases:
+            fresh_labels.append((number, _compress_blob("\n".join(phrases).encode("utf-8"))))
+    spans.append(len(owners))
+
+    n_notes, n_docs = len(note_sizes), len(owners)
+    average = sum(doc_sizes) / (n_docs or 1) or 1.0
+    avg_note = sum(note_sizes) / (n_notes or 1) or 1.0
+    drift = average / base.ceil_average, avg_note / base.ceil_avg_note
+    if max(*drift, 1 / min(drift)) > MAX_DRIFT:
+        return False
+
+    def ceiling(docs, number, count, ratio):
+        best = max(c * 2.2 / (c + _length_norm(doc_sizes[d], base.ceil_average)) for d, c in docs)
+        return best + note_blend * ratio * (count * 2.2 / (count + _length_norm(note_sizes[number], base.ceil_avg_note)))
+
+    def current_ratio(df, note_df):
+        idf = math.log(1 + (n_docs - df + 0.5) / (df + 0.5))
+        return math.log(1 + (n_notes - note_df + 0.5) / (note_df + 0.5)) / (idf or 1.0)
+
+    tmp_bin = tmp_sql = None
+    bin_fd = -1
+    try:
+        bin_fd, tmp_bin = _create_private_temp(folder, f".{bin_path.name}.")
+        sql_fd, tmp_sql = _create_private_temp(folder, f".{sqlite_path.name}.")
+        os.close(sql_fd)
+        con = sqlite3.connect(str(tmp_sql))
+        try:
+            base._con.backup(con)
+            con.executescript("PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF; PRAGMA cache_size = -16000;")
+            with os.fdopen(bin_fd, "wb") as bf:
+                bin_fd = -1
+                bf.write(b"\x00" * BIN_HEADER_SIZE)
+                offsets = []
+                for part in (array("d", [_length_norm(size, average) for size in doc_sizes]),
+                             array("d", [_length_norm(size, avg_note) for size in note_sizes]),
+                             spans, date_ords, doc_meta, headings):
+                    offsets.append(_pad8(bf))
+                    bf.write(part)
+                norm_off, note_norm_off, spans_off, date_ord_off, doc_meta_off, headings_off = offsets
+                postings_off = _pad8(bf)
+
+                raw = base._postings
+                words = raw.cast("I") if raw else memoryview(array("I"))
+                term_rows, added, removed, at = [], set(), set(), 0
+                n_terms = n_note_terms = 0
+
+                def write(term, docs, counts, numbers, note_counts, shares, owned, ratio):
+                    nonlocal at, n_terms, n_note_terms
+                    df, note_df = len(docs) // 4, len(numbers) // 4
+                    n_terms += df > 0
+                    n_note_terms += note_df > 0
+                    sec_off, note_off = at, at + 8 * df
+                    pad = b"\x00" * (-(note_off + 8 * note_df) & 7) if df else b""
+                    ceil_off = note_off + 8 * note_df + len(pad) if df else 0
+                    at += bf.write(b"".join((docs, counts, numbers, note_counts, pad, shares, owned)))
+                    term_rows.append((term, df, sec_off if df else 0, note_df, note_off if note_df else 0, len(owned) // 4,
+                                      ceil_off, _FLOAT64.unpack_from(shares)[0] if df else 0.0, ratio if df else 0.0))
+
+                first = next((old for old, new in enumerate(note_at) if old != new), base.n_notes)
+                for term, df, sec_off, note_df, note_off, ceil_cnt, ceil_off, ratio in base._con.execute(
+                    "SELECT term, df, sec_off, note_df, note_off, ceil_cnt, ceil_off, ceil_ratio FROM terms"
+                ):
+                    sec, nid = sec_off // 4, note_off // 4
+                    numbers = words[nid : nid + note_df]
+                    ids_off = ceil_off + 8 * ceil_cnt
+                    if term not in fresh_notes:
+                        kept = (raw[sec_off : sec_off + 4 * df], raw[sec_off + 4 * df : sec_off + 8 * df],
+                                raw[note_off : note_off + 4 * note_df], raw[note_off + 4 * note_df : note_off + 8 * note_df],
+                                raw[ceil_off : ids_off], raw[ids_off : ids_off + 4 * ceil_cnt])
+                        if numbers[-1] < first:
+                            write(term, *kept, ratio)
+                            continue
+                        moved = [note_at[n] for n in numbers]
+                        if _GONE not in moved:
+                            write(term, array("I", [doc_at[d] for d in words[sec : sec + df]]).tobytes(), kept[1],
+                                  array("I", moved).tobytes(), kept[3], kept[4],
+                                  array("I", [note_at[n] for n in _uint32s(kept[5])]).tobytes(), ratio)
+                            continue
+                    moved = _moved(numbers, note_at)
+                    gone = _gone_at(moved)
+                    docs, counts = words[sec : sec + df], words[sec + df : sec + 2 * df]
+                    note_counts = words[nid + note_df : nid + 2 * note_df]
+                    shares = array("d", bytes(raw[ceil_off : ids_off]))
+                    owned = _moved(_uint32s(raw[ids_off : ids_off + 4 * ceil_cnt]), note_at)
+                    docs, counts, note_counts = _uint32s(docs), _uint32s(counts), _uint32s(note_counts)
+                    for position in gone:
+                        old_id = numbers[position]
+                        del moved[position], note_counts[position]
+                        low = bisect_left(docs, base._spans[old_id])
+                        high = bisect_left(docs, base._spans[old_id + 1], low)
+                        del docs[low:high], counts[low:high]
+                    docs = _moved(docs, doc_at)
+                    for position in _gone_at(owned):
+                        del owned[position], shares[position]
+                    new_docs = defaultdict(list)
+                    for doc, count in fresh_docs.pop(term, ()):
+                        new_docs[owners[doc]].append((doc, count))
+                        position = bisect_left(docs, doc)
+                        docs.insert(position, doc)
+                        counts.insert(position, count)
+                    new_notes = fresh_notes.pop(term, ())
+                    for number, count in new_notes:
+                        position = bisect_left(moved, number)
+                        moved.insert(position, number)
+                        note_counts.insert(position, count)
+                    if docs and not shares:
+                        ratio = current_ratio(len(docs), len(moved))
+                    for number, count in new_notes:
+                        if number in new_docs:
+                            share = ceiling(new_docs[number], number, count, ratio)
+                            position = bisect_left(range(len(shares)), (-share, number),
+                                                   key=lambda i: (-shares[i], owned[i]))
+                            shares.insert(position, share)
+                            owned.insert(position, number)
+                    if bool(df) != bool(docs) and len(term) >= 5 and term.isalpha():
+                        (added if docs else removed).add(term)
+                    if moved:
+                        write(term, *map(bytes, (docs, counts, moved, note_counts, shares, owned)), ratio)
+
+                for term, entries in fresh_notes.items():
+                    docs, ratio, ranked = fresh_docs.get(term, ()), 0.0, []
+                    if docs:
+                        ratio, per_note = current_ratio(len(docs), len(entries)), defaultdict(list)
+                        for doc, count in docs:
+                            per_note[owners[doc]].append((doc, count))
+                        ranked = sorted((-ceiling(per_note[number], number, count, ratio), number)
+                                        for number, count in entries if number in per_note)
+                        if len(term) >= 5 and term.isalpha():
+                            added.add(term)
+                    write(term, *map(bytes, (
+                        array("I", [d for d, _ in docs]), array("I", [c for _, c in docs]),
+                        array("I", [n for n, _ in entries]), array("I", [c for _, c in entries]),
+                        array("d", [-share for share, _ in ranked]), array("I", [n for _, n in ranked]))), ratio)
+
+                total_bytes, pair_id = bf.tell(), os.urandom(16)
+                bf.seek(0)
+                bf.write(struct.pack(BIN_HEADER_FMT, BIN_MAGIC, pair_id, n_notes, n_docs, norm_off, note_norm_off,
+                                     spans_off, doc_meta_off, headings_off, len(headings), postings_off, at, total_bytes,
+                                     date_ord_off))
+                bf.flush()
+                os.fsync(bf.fileno())
+
+            con.execute("DELETE FROM terms")
+            con.executemany("INSERT INTO terms VALUES (?,?,?,?,?,?,?,?,?)", term_rows)
+            _change_trigrams(con, added, removed)
+            _change_phrases(con, "lg_names", note_at, fresh_names)
+            phrases = _change_phrases(con, "lg_members", note_at, fresh_members)
+            labels = [(note_at[nid], blob) for nid, blob in con.execute("SELECT note_id, phrases_blob FROM lg_labels")
+                      if note_at[nid] != _GONE]
+            con.execute("DELETE FROM lg_labels")
+            con.executemany("INSERT INTO lg_labels VALUES (?,?)", sorted(labels + fresh_labels))
+
+            rows = []
+            for number, key in enumerate(keys):
+                note = corpus.notes[key]
+                edges = note.links, note.backlinks, note.superseded_by
+                stored = getattr(note, "stored", None)
+                if stored is not None and stored[1] == edges:
+                    blob = stored[0]
+                else:
+                    blob = _compress_blob(json.dumps(
+                        [note.tags, note.aliases, *edges, note.raw_links, note.raw_newer, note.raw_older],
+                        separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+                rows.append((number, key, place[key], note.rel, note.sha256, *note.signature, note.title,
+                             note.body_start, note.line_count, note.status, note.date, note.dangling, blob))
+            con.execute("DELETE FROM notes")
+            con.executemany("INSERT INTO notes VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+            con.execute("DELETE FROM gone")
+            con.executemany("INSERT INTO gone VALUES (?,?,?,?,?,?)",
+                            [(key, path, *(sig or (None,) * 4)) for key, (path, sig) in corpus.gone.items()])
+            meta = dict(base.meta)
+            if base.meta["bundle_revision"] != bundle.revision:
+                con.execute("DELETE FROM bundle_graph")
+                has_graph, count = _populate_bundle_graph(
+                    con, bundle.path / "graph.json", bundle.manifest.get("files", {}).get("graph.json"))
+                meta |= {"has_bundle_graph": str(int(has_graph)), "n_bundle_graph": str(count)}
+            days = [day for day in date_ords if day]
+            meta |= {
+                "pair_id": pair_id.hex(),
+                "bin_crc32": _crc32(tmp_bin),
+                "bundle_revision": bundle.revision,
+                "n_notes": str(n_notes),
+                "n_docs": str(n_docs),
+                "n_terms": str(n_terms),
+                "n_note_terms": str(n_note_terms),
+                "average": repr(average),
+                "avg_note": repr(avg_note),
+                "min_date_ord": str(min(days)) if days else "",
+                "max_date_ord": str(max(days)) if days else "",
+                "max_date_str": datetime.date.fromordinal(max(days)).isoformat() if days else "",
+                "lg_max_name": str(max((phrase.count(" ") + 1 for phrase in phrases), default=0)),
+                "walked_at": repr(corpus.walked_wall),
+            }
+            con.execute("DELETE FROM meta")
+            con.executemany("INSERT INTO meta VALUES (?,?)", meta.items())
+            con.commit()
+        finally:
+            con.close()
+        _publish_pair(tmp_sql, tmp_bin, sqlite_path, bin_path, bundle)
+        return True
+    except BaseException:
+        if bin_fd >= 0:
+            os.close(bin_fd)
+        for path in filter(None, (tmp_bin, tmp_sql)):
+            path.unlink(missing_ok=True)
+        raise
+
+
+def _note_entries(note):
+    """One note's index entries: (LinkGraph phrases, name phrases, sections with term counts, note-wide term counts)."""
     from .verifier import terms as _terms
 
-    source_idx, source, rel, expected_sha = item
-    try:
-        note = Corpus.read(source, rel)
-    except (Refused, FileNotFoundError) as err:
-        return ("err", source_idx, rel, str(err) if isinstance(err, Refused) else None)
-    if expected_sha is not None and note.sha256 != expected_sha:
-        return ("mismatch", source_idx, rel, note.key)
-
     lines = note.lines
-    line_count = len(lines)
     fm, _ = frontmatter(lines)
     raw_labels = [note.title, *note.aliases, *note.tags, *fm.get("entities", []), *fm.get("entity", [])]
     note_phrases = sorted({" ".join(w) for label in raw_labels if MARK not in label and (w := _words(label))})
@@ -2921,6 +3385,20 @@ def _worker_parse_and_tokenize(item):
         counts = Counter(shared + body_terms)
         note_counts.update(body_terms)
         sec_data.append((begin, heading, end, counts.total(), list(counts.items())))
+    return note_phrases, name_phrases, sec_data, note_counts
+
+
+def _worker_parse_and_tokenize(item):
+    """Run in worker process: read, parse, tokenize, extract LinkGraph labels, discard lines immediately."""
+    source_idx, source, rel, expected_sha = item
+    try:
+        note = Corpus.read(source, rel)
+    except (Refused, FileNotFoundError) as err:
+        return ("err", source_idx, rel, str(err) if isinstance(err, Refused) else None)
+    if expected_sha is not None and note.sha256 != expected_sha:
+        return ("mismatch", source_idx, rel, note.key)
+
+    note_phrases, name_phrases, sec_data, note_counts = _note_entries(note)
 
     # Return slim tuple with ZERO note.lines!
     slim = (
@@ -2931,7 +3409,7 @@ def _worker_parse_and_tokenize(item):
         note.signature,
         note.title,
         note.body_start,
-        line_count,
+        note.line_count,
         note.tags,
         note.aliases,
         note.status,
@@ -3019,6 +3497,9 @@ def _link_slim_notes(slim_meta):
 
     def resolve(entry, target):
         kind, value = target
+        if kind == "text":
+            return resolve_text(value, lambda name: local[(entry["source_label"], name)] or (
+                everywhere[name] if len(everywhere[name]) == 1 else ()), entry["key"])
         if kind == "path":
             value = posixpath.normpath(posixpath.join(posixpath.dirname(entry["rel"]), value.partition("#")[0]))
             key = f"{entry['source_label']}/{value}"
@@ -3065,6 +3546,7 @@ def _streaming_build_worker(args):
         pinned_mode,
         run_flush_notes,
         gone_items,
+        workers,
     ) = args
     sqlite_path, bin_path = Path(sqlite_path), Path(bin_path)
     folder = sqlite_path.parent
@@ -3089,6 +3571,9 @@ def _streaming_build_worker(args):
     skipped = Counter()
     for s_idx, source in enumerate(sources):
         for rel in _listed(source, compiled):
+            if isinstance(rel, Refused):
+                skipped[str(rel)] += 1
+                continue
             key = f"{source.label}/{rel}"
             if pinned_shas is not None and key not in pinned_shas:
                 continue
@@ -3096,7 +3581,7 @@ def _streaming_build_worker(args):
                 continue
             try:
                 check_rel(rel)
-                os.lstat(os.path.join(source.root, rel))
+                _lstat(os.path.join(source.root, rel))
             except Refused as reason:
                 skipped[str(reason)] += 1
                 continue
@@ -3147,12 +3632,12 @@ def _streaming_build_worker(args):
             note_buf.clear()
             buffered_notes = 0
 
-        workers = min(os.cpu_count() or 1, 16)
-        from concurrent.futures import ProcessPoolExecutor
-        import multiprocessing
+        if workers is None:
+            workers = min(effective_cpu_count(), 16)
+        from .ingest import quiet_pool
 
         with open(headings_path, "wb") as hf:
-            with ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("forkserver")) as pool:
+            with quiet_pool(workers) as pool:
                 batch_sz = 2048
                 for bstart in range(0, len(todo), batch_sz):
                     batch = todo[bstart : bstart + batch_sz]
@@ -3441,6 +3926,7 @@ def _streaming_build_worker(args):
                         c_nums, c_shares, ceil_max = _compute_ceiling_arrays(
                             d_arr, c_arr, owners, norm, n_arr, nc_arr, note_norm, idf_val, note_idf_val, NOTE_BLEND
                         )
+                        ceil_ratio = note_idf_val / (idf_val or 1.0)
                         ceil_cnt = len(c_nums)
                         ceil_rel = _pad8(bf) - postings_off
                         bf.write(c_shares.tobytes())
@@ -3449,13 +3935,13 @@ def _streaming_build_worker(args):
                     else:
                         ceil_cnt = 0
                         ceil_rel = 0
-                        ceil_max = 0.0
+                        ceil_max = ceil_ratio = 0.0
 
                     term_rows.append(
-                        (term, df, sec_rel, ndf, note_rel, ceil_cnt, ceil_rel, ceil_max)
+                        (term, df, sec_rel, ndf, note_rel, ceil_cnt, ceil_rel, ceil_max, ceil_ratio)
                     )
                     if len(term_rows) >= 10000:
-                        con.executemany("INSERT INTO terms VALUES (?,?,?,?,?,?,?,?)", term_rows)
+                        con.executemany("INSERT INTO terms VALUES (?,?,?,?,?,?,?,?,?)", term_rows)
                         term_rows.clear()
 
                     if df and len(term) >= 5 and term.isalpha():
@@ -3468,7 +3954,7 @@ def _streaming_build_worker(args):
                             tri_buckets[(fc, tl, term[i : i + 3])].append(term)
 
                 if term_rows:
-                    con.executemany("INSERT INTO terms VALUES (?,?,?,?,?,?,?,?)", term_rows)
+                    con.executemany("INSERT INTO terms VALUES (?,?,?,?,?,?,?,?,?)", term_rows)
                 _flush_trigrams(con, tri_buckets)
 
                 postings_len = bf.tell() - postings_off
@@ -3498,6 +3984,7 @@ def _streaming_build_worker(args):
             meta_rows = [
                 ("schema_version", str(SCHEMA_VERSION)),
                 ("pair_id", pair_id.hex()),
+                ("bin_crc32", _crc32(tmp_bin)),
                 ("parser_hash", INDEX_CODE_HASH),
                 ("bundle_id", bundle_id),
                 ("bundle_revision", bundle_rev),
@@ -3509,6 +3996,8 @@ def _streaming_build_worker(args):
                 ("n_note_terms", str(n_note_terms)),
                 ("average", repr(average)),
                 ("avg_note", repr(avg_note)),
+                ("ceil_average", repr(average)),
+                ("ceil_avg_note", repr(avg_note)),
                 ("min_date_ord", "" if min_date_ord is None else str(min_date_ord)),
                 ("max_date_ord", "" if max_date_ord is None else str(max_date_ord)),
                 ("max_date_str", max_date_str),
@@ -3552,6 +4041,8 @@ def _streaming_build_worker(args):
 
 
 def _streaming_process_entry(args, conn):
+    """Build in this child and send back the result or the error. After Ctrl-C the parent has already stopped
+    listening, so a failed send of the error is dropped rather than printed as a traceback."""
     try:
         res = _streaming_build_worker(args)
         conn.send(("ok", res))
@@ -3563,12 +4054,15 @@ def _streaming_process_entry(args, conn):
             kind = "refused"
         elif isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError):
             kind = "os"
-        conn.send(("err", (kind, type(exc).__name__, getattr(exc, "errno", None), str(exc))))
+        try:
+            conn.send(("err", (kind, type(exc).__name__, getattr(exc, "errno", None), str(exc))))
+        except OSError:
+            pass
     finally:
         conn.close()
 
 
-def build_disk_index_streaming(sqlite_path, bin_path, bundle, *, run_flush_notes=RUN_FLUSH_NOTES, gone=None):
+def build_disk_index_streaming(sqlite_path, bin_path, bundle, *, run_flush_notes=RUN_FLUSH_NOTES, gone=None, workers=None):
     """Build (sqlite_path, bin_path) in an isolated non-daemon child process so the parent daemon keeps zero build RSS."""
     import multiprocessing
 
@@ -3585,6 +4079,7 @@ def build_disk_index_streaming(sqlite_path, bin_path, bundle, *, run_flush_notes
         bundle.manifest["version"] == 2,
         int(run_flush_notes),
         gone_items,
+        workers,
     )
     ctx = multiprocessing.get_context("forkserver")
     parent_conn, child_conn = ctx.Pipe(duplex=False)

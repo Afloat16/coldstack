@@ -1,5 +1,6 @@
 """Read Obsidian vaults, Notion Markdown exports and git repo docs into one scrubbed, linked corpus."""
 
+import codecs
 import errno
 import hashlib
 import json
@@ -9,21 +10,25 @@ import re
 import stat
 import time
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 
 from . import redact
 from .redact import scrub
+from .workers import effective_cpu_count
 
 KINDS = ("obsidian", "notion", "repo")
 SUFFIXES = (".md", ".markdown", ".mdx", ".rst", ".txt")
 SKIP_DIRS = {"node_modules", "vendor", "dist", "build", "__pycache__"}
-MAX_BYTES = 1 << 20
+MAX_BYTES = 16 << 20
+DENIED = "permission denied"
+TOO_LARGE = "file is larger than 16 MiB"
 PARALLEL_READS = 512
 PARSER = hashlib.sha256(Path(__file__).read_bytes() + Path(redact.__file__).read_bytes()).hexdigest()
 STALE = {"superseded", "deprecated", "obsolete", "archived", "rejected", "replaced", "reversed"}
 
-_FENCE = re.compile(r"^([`~]{3,}).*?^\1[^\n]*$|`[^`\n]+`", re.S | re.M)
+_FENCE = re.compile(r"^ {0,3}(`{3,}(?=[^`\n]*$)|~{3,}).*?(?:^ {0,3}\1[^\n]*$|\Z)|`[^`\n]+`", re.S | re.M)
 _WIKI = re.compile(r"!?\[\[([^\]|#\n]*)(?:#[^\]|\n]*)?(?:\|[^\]\n]*)?\]\]")
 _MDLINK = re.compile(r"\[[^\]\n]*\]\(<?([^)\s>]+)>?(?:\s+\"[^\"]*\")?\)")
 _TAG = re.compile(r"(?<![\w/#&])#([A-Za-z][\w/-]*)")
@@ -38,6 +43,10 @@ _MONTHS = ("january", "february", "march", "april", "may", "june", "july", "augu
            "november", "december")
 _ISO_DATE = re.compile(r"(?<!\d)(19[89]\d|20[0-3]\d)(?:-(0[1-9]|1[0-2])(?:-(0[1-9]|[12]\d|3[01]))?)?(?!\d)")
 _NAMED_DATE = re.compile(rf"\b({'|'.join(_MONTHS)})\s+(\d{{1,2}}),?\s+(19[89]\d|20[0-3]\d)\b", re.I)
+_NAMING_KEY = re.compile(r"(?:^|_)(?:alias|aka|also_known_as|(?:legal|short|code|former|trading|display|full|brand)_?name"
+                         r"|codename|nickname|abbreviation|abbr|acronym|slug|ticker|formerly|dba)$")
+_ALSO = re.compile(r"\b(?:also known as|a\.?k\.?a\.?|formerly(?: known as)?|code[- ]?named|nicknamed)\s+[\"“*_]{0,2}"
+                   r"([A-Z][\w&-]*(?: [A-Z][\w&-]*){0,3})")
 DATE_KEYS = ("effective", "decided", "date", "created", "created_time", "created time", "updated", "modified",
              "last_edited", "last_edited_time", "last edited time")
 
@@ -195,14 +204,22 @@ def read_bytes(root, rel):
     except OSError as error:
         if error.errno in (errno.ELOOP, errno.ENOTDIR):
             raise Refused("symlinks are not followed") from None
+        if error.errno in (errno.EACCES, errno.EPERM):
+            raise Refused(DENIED) from None
+        if error.errno in (errno.ENXIO, errno.EOPNOTSUPP):
+            raise Refused("not a regular file") from None
         raise
     with os.fdopen(handle, "rb") as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode):
             raise Refused("not a regular file")
+        if info.st_size > MAX_BYTES:
+            raise Refused(TOO_LARGE)
         data = stream.read(MAX_BYTES + 1)
     if len(data) > MAX_BYTES:
-        raise Refused("file is larger than 1 MiB")
+        raise Refused(TOO_LARGE)
+    if b"\0" in data:
+        raise Refused("not a text file")
     return data, _signature(info)
 
 
@@ -213,7 +230,7 @@ def _signature(info):
 def _state(path):
     try:
         return _signature(os.lstat(path))
-    except FileNotFoundError:
+    except (FileNotFoundError, PermissionError):
         return None
 
 
@@ -247,16 +264,33 @@ def _listed(source, compiled=None):
                    *(rel for rel in _untracked(source) if f"{source.label}/{rel}" not in compiled)})
 
 
+def _lstat(path):
+    try:
+        return os.lstat(path)
+    except PermissionError:
+        raise Refused(DENIED) from None
+
+
 def _candidates(source):
+    """A source's files. A folder below the root that may not be listed comes back as a Refused for the caller to
+    count, like a file that may not be read."""
     if source.kind == "repo":
         yield from sorted(_git_files(source))
         return
-    for folder, names, files in os.walk(source.root, onerror=_raise):
+    denied = []
+
+    def unreadable(error):
+        if not isinstance(error, PermissionError) or error.filename == source.root:
+            raise error
+        denied.append(Refused(DENIED))
+
+    for folder, names, files in os.walk(source.root, onerror=unreadable):
         names[:] = sorted(n for n in names if not n.startswith(".") and n not in SKIP_DIRS)
         base = os.path.relpath(folder, source.root).replace(os.sep, "/")
         prefix = "" if base == "." else f"{base}/"
         for name in sorted(files):
             yield prefix + name
+    yield from denied
 
 
 def _candidates_with_entry(source, compiled=None):
@@ -279,7 +313,14 @@ def _candidates_with_entry(source, compiled=None):
             continue
         dirs = []
         files = []
-        with os.scandir(folder) as it:
+        try:
+            it = os.scandir(folder)
+        except PermissionError:
+            if not prefix:
+                raise
+            yield Refused(DENIED), None
+            continue
+        with it:
             for entry in it:
                 name = entry.name
                 try:
@@ -298,16 +339,26 @@ def _candidates_with_entry(source, compiled=None):
             stack.append((path, f"{prefix}{name}/"))
 
 
-def _raise(error):
-    raise error
-
-
 def _scalar(value):
     return value.strip().strip("\"'")
 
 
 def _items(value):
     return [_scalar(v) for v in value.strip().strip("[]").split(",") if _scalar(v)]
+
+
+def _cp1252_byte(error):
+    return error.object[error.start:error.end].decode("cp1252", "replace"), error.end
+
+
+codecs.register_error("coldmemory-cp1252", _cp1252_byte)
+
+
+def decode_text(data):
+    """Note bytes as text: UTF-8, with any byte that is not UTF-8 read as Windows-1252, BOMs dropped, and CRLF or a
+    lone CR read as a line break."""
+    text = data.decode("utf-8", "coldmemory-cp1252").replace("\ufeff", "")
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def frontmatter(lines):
@@ -318,6 +369,8 @@ def frontmatter(lines):
     for number, line in enumerate(lines[1:], 1):
         if line.strip() in ("---", "..."):
             return meta, number + 1
+        if line.startswith(("```", "~~~")):
+            return {}, 0
         item = re.match(r"^\s*-\s+(.+)$", line)
         pair = re.match(r"^([\w -]+):\s*(.*)$", line)
         if item and key:
@@ -327,7 +380,7 @@ def frontmatter(lines):
             if value.startswith("[["):
                 meta[key] = [value]
             else:
-                meta[key] = _items(value) if value.startswith("[") else [_scalar(value)] if value else []
+                meta[key] = _items(value) if value.startswith("[") else [v] if (v := _scalar(value)) else []
     return {}, 0
 
 
@@ -356,13 +409,51 @@ def _named(values):
     return [target for value in values for target in (_targets(value) or [("wiki", value)])]
 
 
+_LEAD = {"the", "a", "an", "our", "my", "this", "that", "old", "older", "previous", "earlier", "prior", "former"}
+
+
+def _phrase(rest):
+    """The plain-text name after "supersedes" or "replaced by" when the line links nothing: its first clause."""
+    clause = re.split(r"[.;:!?,(](?:\s|$)|\s[-\u2013\u2014]\s", rest.strip(), maxsplit=1)[0].strip(" *_\"'")
+    return [("text", clause)] if re.search(r"\w", clause) else []
+
+
+def text_names(value):
+    """Note names a plain phrase like "the 2021 x-ray rule" may mean, most specific first: with and without years."""
+    words = re.findall(r"[\w-]+", value.lower())
+    while words and words[0] in _LEAD:
+        words.pop(0)
+    plain = [w for w in words if not _ISO_DATE.fullmatch(w)]
+    return list(dict.fromkeys(n for group in (words, plain) if group for n in (" ".join(group), "-".join(group))))
+
+
+def meta_line(text):
+    """True for a line that only dates its note (`Date: 2026-09-10`) or only names what it replaces (`Supersedes
+    [[old]]`): metadata about the note, not something the note says."""
+    text = text.strip()
+    found = _PROPERTY.match(text)
+    if found and found[1].strip().lower() in DATE_KEYS:
+        return True
+    marker = _REPLACES.match(text)
+    return bool(marker) and not re.search(r"[.;!?]\s+\S", marker[2])
+
+
+def resolve_text(value, lookup, own):
+    """The one other note a plain phrase names, or None. lookup(name) gives the keys a lowercased name points at."""
+    for name in text_names(value):
+        found = set(lookup(name)) - {own}
+        if len(found) == 1:
+            return found.pop()
+    return None
+
+
 def _mask(match):
     code = match.group()
     return "\n" * code.count("\n") if "\n" in code else " " * len(code)
 
 
 def parse_note(source, rel, data, signature):
-    text = scrub(data.decode("utf-8-sig", "replace").replace("\r\n", "\n"))
+    text = scrub(decode_text(data))
     lines = text.split("\n")
     meta, start = frontmatter(lines)
     masked = _FENCE.sub(_mask, "\n".join(lines[start:]))
@@ -399,16 +490,37 @@ def parse_note(source, rel, data, signature):
 
     newer, older = _named(meta.get("superseded_by", [])), _named(meta.get("supersedes", []))
     for relation, rest in _REPLACES.findall(masked):
-        (newer if relation.lower().endswith("by") else older).extend(_targets(rest))
+        (newer if relation.lower().endswith("by") else older).extend(_targets(rest) or _phrase(rest))
     dated = [value for key in DATE_KEYS for value in [*meta.get(key, []), properties.get(key, "")]]
     date = next(filter(None, map(note_date, [*dated, title, stem])), "")
     tags = [t.lstrip("#") for t in meta.get("tags", [])] + _items(properties.get("tags", "")) + _TAG.findall(masked)
 
+    named = [*meta.get("aliases", []),
+             *(v for k, values in meta.items() if _NAMING_KEY.search(k) for v in values),
+             *(v.strip("*_ ") for k, v in properties.items() if _NAMING_KEY.search(k.replace(" ", "_").replace("-", "_"))),
+             *(name for line in visible if title and title in line for name in _ALSO.findall(line))]
+
     return Note(
         key=f"{source.label}/{rel}", source=source, rel=rel, sha256=hashlib.sha256(data).hexdigest(),
         signature=signature, lines=lines, title=title, body_start=body_start, sections=sections,
-        tags=sorted({t.lower() for t in tags}), aliases=meta.get("aliases", []), status=status,
+        tags=sorted({t.lower() for t in tags}), aliases=list(dict.fromkeys(named)), status=status,
         raw_links=_targets(masked), raw_newer=newer, raw_older=older, date=date)
+
+
+@contextmanager
+def quiet_pool(workers):
+    """A forkserver process pool whose workers ignore Ctrl-C. The caller stops instead: queued work is cancelled and
+    running chunks finish, so no worker dies holding a queue lock (a hang) or prints a traceback."""
+    from concurrent.futures import ProcessPoolExecutor
+    import multiprocessing
+    import signal
+
+    pool = ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("forkserver"),
+                               initializer=signal.signal, initargs=(signal.SIGINT, signal.SIG_IGN))
+    try:
+        yield pool
+    finally:
+        pool.shutdown(cancel_futures=True)
 
 
 def _read_or_refusal(item):
@@ -462,12 +574,13 @@ class Corpus:
     and so does a query that reaches a removed note whose file is back. Given the compiled note keys as untracked,
     an unpinned corpus also reads the untracked documents of repo sources that were never compiled (see _listed)."""
 
-    def __init__(self, sources, pinned=None, *, load_cache=True, untracked=None):
+    def __init__(self, sources, pinned=None, *, load_cache=True, untracked=None, workers=None):
         if not sources:
             raise ValueError("at least one source is required")
         if len({s.label for s in sources}) != len(sources):
             raise ValueError("two sources have the same folder name")
         self.pinned = pinned
+        self._workers = workers
         self.untracked = untracked if pinned is None else None
         self.sources = sources
         self.notes = {}
@@ -475,6 +588,7 @@ class Corpus:
         self.cache = _cache_file(sources) if load_cache else None
         self._cache_loaded = load_cache != "lazy"
         self.parsed = _load_cache(self.cache) if (self.cache and self._cache_loaded) else {}
+        self.prefer_index = False
         self.walked = None
         self.walked_wall = None
         self.allowed = set()
@@ -544,6 +658,10 @@ class Corpus:
         return False
 
     def refresh(self):
+        # An indexed query still has to repair a failed citation or a returning file.
+        if (self.prefer_index and self._disk_index is not None and not self._forgotten
+                and not self.returned() and "COLDMEMORY_WALK_SECONDS" not in os.environ):
+            return False
         within = float(os.environ.get("COLDMEMORY_WALK_SECONDS") or 0)
         started = time.monotonic()
         started_wall = time.time()
@@ -556,7 +674,13 @@ class Corpus:
             self._cache_loaded = True
         order, parsed, todo, skipped, seen = [], {}, [], Counter(), set()
         for source in self.sources:
+            if os.path.islink(source.root):
+                skipped["symlinks are not followed"] += 1
+                continue
             for rel in _listed(source, self.untracked):
+                if isinstance(rel, Refused):
+                    skipped[str(rel)] += 1
+                    continue
                 key = f"{source.label}/{rel}"
                 if self.pinned is not None and key not in self.pinned:
                     continue
@@ -567,7 +691,7 @@ class Corpus:
                     if rel not in self.allowed:
                         check_rel(rel)
                         self.allowed.add(rel)
-                    info = os.lstat(os.path.join(source.root, rel))
+                    info = _lstat(os.path.join(source.root, rel))
                 except Refused as reason:
                     skipped[str(reason)] += 1
                     continue
@@ -652,6 +776,9 @@ class Corpus:
             label_prefix = f"{source.label}/"
             root = source.root
             for rel, entry in _candidates_with_entry(source, self.untracked):
+                if isinstance(rel, Refused):
+                    skipped[str(rel)] += 1
+                    continue
                 key = label_prefix + rel
                 if pinned is not None and key not in pinned:
                     continue
@@ -663,9 +790,12 @@ class Corpus:
                         skipped[str(reason)] += 1
                         continue
                 try:
-                    info = entry.stat(follow_symlinks=False) if entry is not None else os.lstat(os.path.join(root, rel))
+                    info = entry.stat(follow_symlinks=False) if entry is not None else _lstat(os.path.join(root, rel))
                 except FileNotFoundError:
                     seen.discard(key)
+                    continue
+                except Refused as reason:
+                    skipped[str(reason)] += 1
                     continue
                 if cached_sigs is not None:
                     _classify(key, source, rel, info, cached_sigs)
@@ -729,15 +859,11 @@ class Corpus:
             self._generation += 1
         return changed
 
-    @staticmethod
-    def _read_all(todo):
+    def _read_all(self, todo):
         if len(todo) < PARALLEL_READS:
             return [_read_or_refusal(item) for item in todo]
-        from concurrent.futures import ProcessPoolExecutor
-        import multiprocessing
-
-        workers = min(os.cpu_count() or 1, 32)
-        with ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("forkserver")) as pool:
+        workers = self._workers if self._workers is not None else min(effective_cpu_count(), 32)
+        with quiet_pool(workers) as pool:
             return list(pool.map(_read_or_refusal, todo, chunksize=max(1, len(todo) // (workers * 8))))
 
     @staticmethod
@@ -757,6 +883,9 @@ class Corpus:
 
         def resolve(note, target):
             kind, value = target
+            if kind == "text":
+                return resolve_text(value, lambda name: local[note.source.label, name] or (
+                    everywhere[name] if len(everywhere[name]) == 1 else ()), note.key)
             if kind == "path":
                 value = posixpath.normpath(posixpath.join(posixpath.dirname(note.rel), value.partition("#")[0]))
                 key = f"{note.source.label}/{value}"

@@ -24,10 +24,12 @@ from . import __version__, card_router, live_cards, rbac
 from .cold_archive import build_cold_archive, render_woken_card, wake_archived_cards
 from .event_log import EventStore, ProvenanceTier, _hash, _json, _timestamp, classify_turn, owner_spans
 from .hook_cmd import CLEAN_SLATE_PREFIX
+from .limits import NOTICE, SAFETY_MS
 from .push import tokens
 from .redact import scrub
 
 MAX_BODY = 1 << 20
+ANSWER_MS = SAFETY_MS * 0.8
 MIN_REMOTE_TOKEN = 24
 MAX_EVENTS = 500
 TURN_KINDS = ('turn', 'session_start', 'post_compact', 'first_turn')
@@ -364,22 +366,30 @@ class HubServer:
         clean_slate = body.get('clean_slate') is True or bool(CLEAN_SLATE_PREFIX.match(prompt))
         snapshot = self._snapshot
 
+        late = []
+
+        def left():
+            return max(0.0, ANSWER_MS - (time.perf_counter() - start) * 1000)
+
         def hot(limit):
-            return card_router.route_snapshot(snapshot, prompt, cwd, turn_kind, limit, 100.0, clean_slate=clean_slate,
+            return card_router.route_snapshot(snapshot, prompt, cwd, turn_kind, limit, left(), clean_slate=clean_slate,
                                               allowed_scopes=allowed)
 
         packet, woken_sids = hot(max_tokens), []
         cards = re.search(r'L2:(\d+) cards', packet)
         if body.get('wake_archive', True) is True and not clean_slate and not (cards and int(cards[1])):
-            woken = wake_archived_cards(self.archive, prompt, exclude_sids=snapshot['streams'], limit=1, deadline_ms=150,
-                                        allowed_scopes=allowed)
+            woken = wake_archived_cards(self.archive, prompt, exclude_sids=snapshot['streams'], limit=1, deadline_ms=left(),
+                                        allowed_scopes=allowed, late=late)
             cold = render_woken_card(woken[0], max_tokens=min(160, max_tokens // 2)) if woken else ''
             if cold:
                 combined = (hot(max(0, max_tokens - tokens(cold) - 1)) + '\n' + cold).strip() + '\n'
-                if tokens(combined) <= max_tokens:
+                if NOTICE in combined and NOTICE not in packet:
+                    late.append('combined')
+                elif tokens(combined) <= max_tokens:
                     packet, woken_sids = combined, [woken[0]['sid']]
         return dict(packet=packet, tokens=tokens(packet), woken_sids=woken_sids,
-                    elapsed_ms=round((time.perf_counter() - start) * 1000, 3))
+                    elapsed_ms=round((time.perf_counter() - start) * 1000, 3),
+                    **(dict(notice=NOTICE) if late and NOTICE not in packet else {}))
 
     def add_events(self, body, role):
         scope = body.get('scope', 'private')
@@ -401,10 +411,8 @@ class HubServer:
                     elif row['text'] != scrub(event['text']):
                         raise HubError(409, 'native_id %s revision %s already stored with different text'
                                        % (event['native_id'], event['revision']))
-                spans = [_owner_witness(event, self.owner_dir) for event in fresh
-                         if event['tier'] == ProvenanceTier.T0_OWNER]
                 try:
-                    added = store.checkpoint(feed, fresh, spans)
+                    added = store.checkpoint(feed, fresh, owner_witness=lambda event: _owner_witness(event, self.owner_dir))
                 except ValueError as error:
                     raise HubError(403, str(error))
                 if added:

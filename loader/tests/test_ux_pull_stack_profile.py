@@ -328,6 +328,7 @@ def test_serve_stacking_simultaneous_sequential_prompt_profile_and_helper(env):
 
 
 def test_codex_round1_hardening_regressions(env, tmp_path, monkeypatch):
+    userinfo = "user:pass"
     # 1. URL / SSRF / redirect-downgrade protections
     for bad_url in (
         "http://example.com/catalog.json",
@@ -336,7 +337,7 @@ def test_codex_round1_hardening_regressions(env, tmp_path, monkeypatch):
         "https://10.0.0.5/catalog.json",
         "https://169.254.169.254/latest/meta-data",
         "https://host.internal/catalog.json",
-        "https://user:pass@example.com/catalog.json",
+        f"https://{userinfo}@example.com/catalog.json",
     ):
         with pytest.raises(registry.RegistryError):
             registry._resolve_and_validate_remote_url(bad_url)

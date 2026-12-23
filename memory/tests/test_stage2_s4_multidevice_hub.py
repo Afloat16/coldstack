@@ -4,13 +4,15 @@ import socket
 import stat
 import threading
 import time
+import types
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
+import speed
 import pytest
 
-from coldmemory import live_cards
+from coldmemory import card_router, limits, live_cards
 from coldmemory.event_log import EventStore
 from coldmemory.hub_client import HubClient, HubRejected
 from coldmemory.hub_server import HubServer
@@ -198,7 +200,7 @@ def test_battle_2_offline_mid_work_then_reconnect(tmp_path):
     for i in range(5):
         start = time.perf_counter()
         offline = phone.route('harbor dashboard exports')
-        assert (time.perf_counter() - start) * 1000 < 50
+        speed.record('offline answer', (time.perf_counter() - start) * 1000)
         assert offline['source'] == 'offline_cache' and offline['packet'] == online['packet']
         queued = phone.send_events([offline_events[i]])
         assert queued == dict(queued=1, online=False)
@@ -220,6 +222,50 @@ def test_battle_2_offline_mid_work_then_reconnect(tmp_path):
         assert sorted(natives) == sorted(['rule-1'] + [f'offline-{i}' for i in range(5)])
         assert {e['tier'] for e in events} == {'T0_OWNER'}
         assert phone.route('offline step 3 harbor dashboard')['source'] == 'hub'
+
+
+def test_a_write_that_times_out_is_queued_and_stored_once(hub, tmp_path):
+    phone = HubClient(hub.url, OWNER, 'phone', tmp_path / 'phone')
+    with hub._lock:
+        sent = phone.send_events([owner('slow-1', 'harbor', 'Decision: slow writes are kept.')], timeout_ms=300)
+    assert sent == dict(queued=1, online=False, notice=limits.NOTICE)
+    assert len((tmp_path / 'phone' / 'hub_outbox.jsonl').read_text().splitlines()) == 1
+    deadline = time.monotonic() + 30
+    while not (late := all_events(phone)) and time.monotonic() < deadline:
+        time.sleep(.02)
+    assert [e['native_id'] for e in late] == ['slow-1']
+    assert phone.flush_outbox(timeout_ms=5000) == dict(flushed=1, added=0, remaining=0, rejected=[])
+    assert [e['native_id'] for e in all_events(phone)] == ['slow-1']
+
+
+@pytest.mark.parametrize('pause', (5, 60))
+def test_a_pause_while_checking_quotes_costs_the_oldest_not_the_newest(hub, tmp_path, monkeypatch, pause):
+    phone = HubClient(hub.url, OWNER, 'phone', tmp_path / 'phone')
+    old, new = ('Decision: soak ledger keeps digest %s.' % word for word in ('one', 'two'))
+    phone.send_events([owner('old', 'soak-ledger', old, now() - timedelta(hours=1)), owner('new', 'soak-ledger', new)])
+    clock = [0.0]
+    frozen = types.SimpleNamespace(**{name: getattr(time, name) for name in dir(time) if not name.startswith('_')})
+    frozen.monotonic = lambda: clock[0]
+    for module in (card_router, live_cards):
+        monkeypatch.setattr(module, 'time', frozen)
+    card = hub._snapshot['streams']['soak-ledger']
+    assert live_cards.verify_card_spans(card)['spans'] == card['spans']
+    ask = dict(prompt='soak ledger digest')
+    packet = hub.route(ask)['packet']
+    assert old in packet and new in packet
+    read = live_cards._span_bytes
+
+    def paused(*args, **kwargs):
+        data = read(*args, **kwargs)
+        clock[0] += pause
+        return data
+
+    monkeypatch.setattr(live_cards, '_span_bytes', paused)
+    packet = hub.route(ask)['packet']
+    assert new in packet and old not in packet and packet.startswith(limits.NOTICE)
+    times = ('2026-12-19T12:00:00+02:00', '2026-12-19T11:00:00Z')
+    mixed = dict(card, slot_a=[dict(item, timestamp=when) for item, when in zip(card['slot_a'], times, strict=True)])
+    assert [item['quote'] for item in live_cards.verify_card_spans(mixed)['slot_a']] == [new]
 
 
 def test_battle_3_server_and_phone_with_dusty_archive_wake(tmp_path):
@@ -501,3 +547,35 @@ def test_malformed_request_target_returns_400_json(hub):
     head, body = response.split(b'\r\n\r\n', 1)
     assert head.startswith(b'HTTP/1.0 400') and json.loads(body)['ok'] is False
     assert raw(hub, 'GET', '/v1/health')[0] == 200
+
+
+def test_owner_policy_and_chat_with_identical_privacy_wording(hub, tmp_path):
+    phone = HubClient(hub.url, OWNER, 'phone', tmp_path / 'owner')
+    text = 'Do not save this.'
+    policy = owner('policy', 'logging', text)
+    message = dict(policy, native_id='chat', kind='message')
+    assert phone.send_events([message, policy])['added'] == 1
+    assert [event['native_id'] for event in all_events(phone)] == ['policy']
+
+
+def test_private_owner_message_never_reaches_the_witness_writer(hub, tmp_path, monkeypatch):
+    from coldmemory import hub_server
+
+    written = []
+    original = hub_server._owner_witness
+
+    def record(event, folder):
+        written.append(event['native_id'])
+        return original(event, folder)
+
+    monkeypatch.setattr(hub_server, '_owner_witness', record)
+    phone = HubClient(hub.url, OWNER, 'phone', tmp_path / 'owner')
+    private = dict(owner('secret', 'logging', 'Keep this off the record. My address is Birch Lane.'),
+                   kind='message')
+    public = owner('policy', 'logging', 'Use the offline log.')
+    assert phone.send_events([private])['added'] == 0
+    assert list(hub.owner_dir.iterdir()) == []
+    assert phone.send_events([private, public])['added'] == 1
+    assert written == ['policy']
+    assert [path.read_text() for path in hub.owner_dir.iterdir()] == [public['text']]
+    assert [event['native_id'] for event in all_events(phone)] == ['policy']

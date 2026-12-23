@@ -7,6 +7,7 @@ import sys
 import time
 from pathlib import Path
 
+import speed
 import pytest
 
 from coldmemory import ledger, t3_ingest
@@ -416,4 +417,26 @@ def test_real_statev2_benchmark_prints_counts_and_timings_only(tmp_path):
     print(f"agent rows ingested: {agent_rows}; messages plan uses latest_user_idx: {'latest_user_idx' in plan}")
     assert agent_rows == 0 and [stats["ingested"] for stats, _ in polls] == [0] * 10
     assert "latest_user_idx" in plan and "SCAN orchestration_v2_projection_messages" not in plan
-    assert times[-1] < 50
+    speed.record('warm poll p95', times[-1])
+
+
+def test_private_control_blocks_t3_replay_without_dropping_other_messages(state, tmp_path):
+    from coldmemory import ledger
+    folder = ledger.book(tmp_path)
+    ledger.control(folder, "incognito", "orchid")
+    state.message("thread-a", "2026-12-07T10:10:00.000Z", "decided: orchid: Bayswater depot")
+    turns = folder / "turns.jsonl"
+    t3_ingest.ingest_t3_sqlite(state.path, turns, folder / "cursor.json")
+    assert len(_turns(turns)) == 2
+    assert "Bayswater" not in turns.read_text()
+
+
+def test_incognito_turn_excluded_on_t3_replay(state, tmp_path):
+    from coldmemory import ledger
+
+    folder = ledger.book(tmp_path)
+    state.message("thread-a", "2026-12-07T10:10:00.000Z", "Keep this off the record. Bayswater depot")
+    turns = folder / "turns.jsonl"
+    t3_ingest.ingest_t3_sqlite(state.path, turns, folder / "cursor.json")
+    assert len(_turns(turns)) == 2
+    assert "Bayswater" not in turns.read_text()

@@ -75,6 +75,16 @@ def test_dated_sessions_are_separate_entries_not_versions_of_one_note(rides):
     assert len(kept) == len(hits) and not warnings and not dropped
 
 
+def test_dated_sessions_that_log_the_same_thing_differently_both_stay(tmp_path):
+    files = {f"log{n}.md": f"---\ndate: {day}\n---\n# Chat session {day} 10:00\n\nThe workshop has {count} spare tyres left.\n"
+             for n, (day, count) in enumerate((("2023-05-02", 12), ("2023-05-09", 14)))}
+    logs, query = engine(tmp_path, files), "spare tyres left in the workshop"
+    hits, _ = logs.search(query, 8)
+    assert len(hits) == 2 and min(h.coverage for h in hits) >= MIN_COVERAGE
+    kept, warnings, _, dropped = logs._unmarked(hits, query)
+    assert len(kept) == 2 and not warnings and not dropped
+
+
 def test_dated_versions_of_a_policy_still_replace_each_other(tmp_path):
     files = {f"Office Hours {day}.md": f"---\ndate: {day}\n---\n# Office Hours {day}\n\nOffice hours run at {hour} on Mondays.\n"
              for day, hour in (("2024-01-10", "15:00"), ("2024-03-05", "11:00"))}

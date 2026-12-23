@@ -41,7 +41,7 @@ def wheel_dir(tmp_path_factory):
         pytest.skip(f"setuptools>=70.1 is required to build a wheel offline (found {version})")
     tmp = tmp_path_factory.mktemp("wheel")
     src = tmp / "src"
-    for rel in ("pyproject.toml", "README.md", "LICENSE", "skills/coldmemory/SKILL.md",
+    for rel in ("setup.py", "pyproject.toml", "README.md", "LICENSE", "skills/coldmemory/SKILL.md",
                 "integrations/hermes/coldmemory/__init__.py", "integrations/hermes/coldmemory/plugin.yaml"):
         (src / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / rel, src / rel)

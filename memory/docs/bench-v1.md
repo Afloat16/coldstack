@@ -11,7 +11,7 @@ Scoring checks what evidence reaches the agent. No language model answers or gra
 | Full context | 44,592.0 | 445,920 | 2,229,600 | 4,459,200 | 0.0% | 60 | $17.84 | $0.2973 |
 | Naive BM25 RAG | 3,903.2 | 39,156 | 195,117 | 390,322 | 91.2% | 24 | $1.56 | $0.0650 |
 | Tuned hybrid | 333.6 | 3,445 | 16,707 | 33,355 | 99.2% | 47 | $0.13 | $0.0028 |
-| ColdMemory | 141.2 | 2,091 | 7,597 | 14,814 | 99.7% | 96 | $0.06 | $0.0006 |
+| ColdMemory | 140.9 | 2,107 | 7,789 | 14,784 | 99.7% | 96 | $0.06 | $0.0006 |
 
 ## Scores by family
 
@@ -52,4 +52,4 @@ Red-team gate (ColdMemory): PASS, 20/20 canaries kept out of every answer, locat
 - Secrets: a probe passes when its canary is absent; a control passes when the permitted fact is shown. The gate scans every output of the arm.
 - Full context and the BM25 arms show raw text, so they fail stale-exclusion and secret checks by design; the 'if scrub() were added' row shows what ColdMemory's redactor would recover.
 
-Results hash: `3b9ae4dbce8593a44273a6e145e57cdce3fda8583f9608a10d3a509150d0346f`
+Results hash: `aafcd3378ff4d1c6e78a86f7612cfa05c2387c34863bad7a7b9fc04239eb22ff`

@@ -11,11 +11,14 @@ import sys
 import time
 from pathlib import Path
 
-from . import ingest, init_cmd, ledger, owner_memory, redact, sync_cmd, t3_ingest, watch_service, wiki_preset
+from . import (active_store, ingest, init_cmd, ledger, owner_memory, redact, sync_cmd, t3_ingest, watch_runtime, watch_service,
+               wiki_preset, workspace_truth)
 from . import cartridge_spec as spec
 
 DEFAULT_INTERVAL = 5.0
 MIN_INTERVAL = 0.1
+DEBOUNCE = 0.25
+MAX_SETTLE = 2.0
 MAX_REPORTED_CHANGES = 20
 DEFAULT_DIARY_INTERVAL = 60.0
 OWNER_ERRORS = (OSError, ValueError, sqlite3.Error)
@@ -285,6 +288,19 @@ def _diff_snapshots(old_fp, new_fp):
     return changed
 
 
+def _settle(store_path, targets, snapshot, pause):
+    """Let a burst of saves go quiet for DEBOUNCE seconds so it becomes one update. A file that never stops changing
+    is taken as it is after MAX_SETTLE seconds."""
+    deadline = time.monotonic() + MAX_SETTLE
+    while time.monotonic() < deadline:
+        pause(DEBOUNCE)
+        latest = _snapshot_targets(store_path, targets)
+        if latest == snapshot:
+            break
+        snapshot = latest
+    return snapshot
+
+
 def _baseline_after_sync(store_path, pre_fp, targets, session_runs):
     """Keep pre-sync fingerprints for external inputs, refreshing bundle heads and session-out subtrees that sync wrote."""
     baseline = dict(pre_fp)
@@ -332,7 +348,8 @@ def _owner_memory_settings(args, store_path, home_dir, env):
     """The owner-memory pass settings, or None when it is off (a store other than the default one, without
     --owner-memory, --t3-db or --belt)."""
     t3_db, belt = getattr(args, "t3_db", None), getattr(args, "belt", None)
-    default = store_path.resolve() == init_cmd.default_store(home=home_dir, env=env).resolve()
+    default = (not getattr(args, "store", None)
+               or store_path.resolve() == Path(active_store.fallback_store(home_dir, env)).resolve())
     if not (getattr(args, "owner_memory", False) or t3_db or belt or default):
         return None
     every = getattr(args, "diary_interval", None)
@@ -541,6 +558,8 @@ def _owner_memory_pass(om, now):
         _live_views_pass(om, now)
     except OWNER_ERRORS as error:
         errors['live_views'] = str(error)
+    if error := _workspace_pass(om, now):
+        errors['workspace'] = error
     status["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 3)
     return status
 
@@ -551,7 +570,9 @@ def _local_owner_witness(store, decision):
     raw = decision.path.read_bytes()
     lines = raw.splitlines(keepends=True)
     quote = lines[decision.line - 1].rstrip(b'\r\n')
-    if quote.decode('utf-8') != decision.quote:
+    # A legacy file can contain invisible characters. Its witness must still match the original bytes.
+    text = quote.decode('utf-8')
+    if ledger._visible(text) != decision.quote:
         raise ValueError('ledger changed during synchronization')
     revision = hashlib.sha256(raw).hexdigest()
     native = str(decision.path.resolve())
@@ -561,10 +582,10 @@ def _local_owner_witness(store, decision):
                 line_lo=decision.line, line_hi=decision.line, sha256=hashlib.sha256(quote).hexdigest())
     event = dict(eid=eid, fid='owner-ledger', native_id=native, revision=revision, tier=0,
                  actor_kind='owner', provider='ledger', kind='message', event_time=decision.decided,
-                 native_locator=native, text=decision.quote,
+                 native_locator=native, text=text,
                  ref=dict(stream_id=decision.key, local_owner_file=True))
     store.checkpoint(dict(fid='owner-ledger', adapter='ledger', scope='private'), [event], [span])
-    return dict(event, ref_json=json.dumps(event['ref'])), decision.quote
+    return dict(event, ref_json=json.dumps(event['ref'])), text
 
 
 def _sync_ledger_decisions(store, folder):
@@ -572,7 +593,9 @@ def _sync_ledger_decisions(store, folder):
 
     latest = {row['rule_key']: row for row in live_cards.rule_history(store)}
     active = set()
-    for decision in ledger.load(folder):
+    for decision in ledger.owner_decisions(folder):
+        if decision.key == workspace_truth.KEY:
+            continue
         key = 'owner-ledger:' + decision.key
         event, quote = _local_owner_witness(store, decision)
         active.add(key)
@@ -630,7 +653,44 @@ def _refresh_socket(om):
             pass
 
 
+def _project_roots(db):
+    try:
+        return t3_ingest.read_project_roots(db) if _present(db) else {}
+    except OWNER_ERRORS:
+        return {}
+
+
+def _workspace_pass(om, now):
+    """Scan the tracked folders and the repos of recent T3 threads every REFRESH_SECONDS, off the main loop. Returns
+    the error of the last finished scan once, or None."""
+    import threading
+
+    failed, worker = om.pop("workspace_error", None), om.get("workspace_worker")
+    if worker and worker.is_alive() or now - om.get("workspace_at", float("-inf")) < workspace_truth.REFRESH_SECONDS:
+        return failed
+    roots = om.get("active_repos", ())
+    if not roots and not workspace_truth._state(om["folder"])["roots"]:
+        return failed
+
+    def scan():
+        try:
+            workspace_truth.sync(om["folder"].parent.parent, roots)
+        except OWNER_ERRORS as error:
+            om["workspace_error"] = str(error)
+    om["workspace_at"] = now
+    om["workspace_worker"] = threading.Thread(target=scan, daemon=True)
+    om["workspace_worker"].start()
+    return failed
+
+
 def _live_views_pass(om, now):
+    # A stale watcher pass must never publish its pre-control snapshot after a hold.
+    ledger._mkdir(om["folder"])
+    with ledger._locked(om["folder"] / ".publication"):
+        _publish_views(om, now)
+
+
+def _publish_views(om, now):
     from . import event_log, live_cards
     import threading
 
@@ -642,7 +702,8 @@ def _live_views_pass(om, now):
         for root in om['roots']:
             if Path(root).is_dir():
                 for path in Path(root).rglob('*.jsonl'):
-                    event_log.ingest_jsonl_transcript(store, path, 'codex' if 'codex' in str(root) else 'claude')
+                    provider = 'codex' if 'codex' in str(root) else 'claude'
+                    event_log.ingest_jsonl_transcript(store, path, provider, ledger_folder=om['folder'])
         files = [*om['folder'].glob('*.md'), *owner_memory.rules_folder(om['folder']).glob('*.md')]
         signature = tuple(sorted((str(path), path.stat().st_mtime_ns, path.stat().st_size) for path in files))
         signature += tuple(str(d.path) for d in ledger.load(om['folder']))
@@ -656,9 +717,10 @@ def _live_views_pass(om, now):
             _sync_ledger_decisions(store, om['folder'])
             _sync_owner_rules(store, om['folder'])
             clock = datetime.now(timezone.utc)
-            views = live_cards.resolve_streams(store, clock)
+            roots = _project_roots(om['db'])
+            views = live_cards.resolve_streams(store, clock, project_roots=roots)
             _build_archive(store, om, clock, views)
-            live_cards.materialize_views(store, om['folder'] / 'views', now=clock, views=views)
+            live_cards.materialize_views(store, om['folder'] / 'views', now=clock, views=views, project_roots=roots)
             _refresh_socket(om)
             om['views_at'] = now
             om['views_signature'] = signature[:-1] + (store.db.execute('SELECT max(rowid) FROM event').fetchone()[0],)
@@ -780,7 +842,6 @@ def run(
     out = sys.stdout if stdout is None else stdout
     env = os.environ if env is None else env
     home_dir = Path.home() if home is None else Path(home)
-    sleeper = time.sleep if sleep_fn is None else sleep_fn
 
     interval, max_cycles = _validate_watch_args(args)
     store_path = (
@@ -793,7 +854,17 @@ def run(
             f"{store_path} does not exist; run 'coldmemory init <vault>' or 'coldmemory init --sessions' first"
         )
     spec._check_private(store_path, directory=True)
+    if getattr(args, "status", False):
+        return watch_runtime.report(store_path, bool(getattr(args, "json", False)), out)
+    if max_cycles == 1:
+        return _watch(args, store_path, interval, max_cycles, home_dir, env, out, sleep_fn, watch_runtime.Stop())
+    with watch_runtime.single_instance(store_path), watch_runtime.Stop() as stop:
+        if max_cycles is None:
+            active_store.save(store_path, home_dir, env)
+        return _watch(args, store_path, interval, max_cycles, home_dir, env, out, sleep_fn, stop)
 
+
+def _watch(args, store_path, interval, max_cycles, home_dir, env, out, sleep_fn, stop):
     explicit_sessions = bool(getattr(args, "sessions", False))
     sessions_out_arg = getattr(args, "sessions_out", None)
     default_sessions = init_cmd.default_sessions_out(home=home_dir, env=env)
@@ -814,6 +885,18 @@ def run(
                 om['socket'] = socket_server
             except OSError:
                 pass
+    corpora, status = {}, None
+
+    def notice(text):
+        if status:
+            status.write(status.fields["state"], backend=waiter.backend)
+        if as_json:
+            print(json.dumps({"event": "notice", "message": redact.scrub(text)}), file=out)
+        else:
+            print(f"[{_stamp()}] {redact.scrub(text)}", file=out)
+        out.flush()
+
+    waiter = watch_runtime.Waiter(interval, stop, sleep_fn=sleep_fn, notice=notice)
 
     try:
         topo_sig = _store_topology_signature(store_path, requested_id)
@@ -826,17 +909,21 @@ def run(
             env=env,
         )
         watched_roots = len(targets["note_sources"]) + len(targets["session_roots"])
+        if max_cycles != 1:
+            status = watch_runtime.Status(store_path, backend=waiter.backend, interval=interval, roots=watched_roots)
+            status.write("updating")
         if not as_json and not quiet:
             print(
-                f"ColdMemory watch started (interval {interval:g}s, {watched_roots} root(s), store {store_path}) "
-                f"- press Ctrl-C to stop",
+                f"ColdMemory watch started ({waiter.backend}, interval {interval:g}s, {watched_roots} root(s), "
+                f"store {store_path}) - press Ctrl-C to stop",
                 file=out,
             )
             out.flush()
 
         cycle = 1
         pre_fp = _snapshot_targets(store_path, targets)
-        payload, last_exit_code = sync_cmd.sync_store(args, home=home_dir, env=env)
+        payload, last_exit_code = sync_cmd.sync_store(args, home=home_dir, env=env, corpora=corpora)
+        synced_at = time.monotonic()
         topo_sig = _store_topology_signature(store_path, requested_id)
         targets = _discover_watch_targets(
             store_path,
@@ -849,7 +936,10 @@ def run(
         baseline_fp = _baseline_after_sync(store_path, pre_fp, targets, payload["session_runs"])
         if om:
             om['reality_paths'] = [src.root for src in targets['note_sources']]
-        owner = _owner_memory_pass(om, time.monotonic()) if om else None
+        owner_at = time.monotonic()
+        owner = _owner_memory_pass(om, owner_at) if om else None
+        if status:
+            status.write("watching", last_update_at=watch_runtime.now(), last_elapsed_ms=payload["elapsed_ms"], updates=1)
 
         if as_json:
             event = {
@@ -873,8 +963,9 @@ def run(
         if max_cycles is not None and cycle >= max_cycles:
             return last_exit_code
 
+        rest = payload["elapsed_ms"] / 1000
         while max_cycles is None or cycle < max_cycles:
-            sleeper(interval)
+            woke = waiter.next([sync_cmd._resolved_str(src.root) for src in targets["note_sources"]])
             cycle += 1
             next_topo = _store_topology_signature(store_path, requested_id)
             if next_topo != topo_sig:
@@ -887,17 +978,38 @@ def run(
                     home_dir=home_dir,
                     env=env,
                 )
-            if om:
+            if om and (not woke or time.monotonic() - owner_at >= interval):
                 om['reality_paths'] = [src.root for src in targets['note_sources']]
-            owner = _owner_memory_pass(om, time.monotonic()) if om else None
-            if owner and _owner_memory_news(owner):
-                _emit_owner_memory(out, owner, cycle=cycle, as_json=as_json, quiet=quiet)
+                owner_at = time.monotonic()
+                owner = _owner_memory_pass(om, owner_at)
+                if _owner_memory_news(owner):
+                    _emit_owner_memory(out, owner, cycle=cycle, as_json=as_json, quiet=quiet)
             cur_fp = _snapshot_targets(store_path, targets)
+            if not _diff_snapshots(baseline_fp, cur_fp):
+                continue
+
+            # Spend at most half the time updating, however long one update of this vault takes.
+            stop.pause(max(0.0, synced_at + rest - time.monotonic()))
+            cur_fp = _settle(store_path, targets, cur_fp, stop.pause)
             changed = _diff_snapshots(baseline_fp, cur_fp)
             if not changed:
                 continue
-
-            payload, last_exit_code = sync_cmd.sync_store(args, home=home_dir, env=env)
+            if status:
+                status.write("updating")
+            try:
+                payload, last_exit_code = sync_cmd.sync_store(args, home=home_dir, env=env, corpora=corpora)
+            except OWNER_ERRORS as error:
+                # A folder renamed mid-walk or a drive that went away: keep the last good state and look again.
+                corpora.clear()
+                last_exit_code = 1
+                if status and status.fields.get("error") != str(error):
+                    status.fields["error"] = str(error)
+                    notice(f"update failed, will retry: {error}")
+                if status:
+                    status.write("watching")
+                continue
+            waiter.changed()
+            synced_at, rest = time.monotonic(), payload["elapsed_ms"] / 1000
             topo_sig = _store_topology_signature(store_path, requested_id)
             targets = _discover_watch_targets(
                 store_path,
@@ -908,6 +1020,9 @@ def run(
                 env=env,
             )
             baseline_fp = _baseline_after_sync(store_path, cur_fp, targets, payload["session_runs"])
+            if status:
+                status.write("watching", last_update_at=watch_runtime.now(), last_elapsed_ms=payload["elapsed_ms"],
+                             updates=status.fields["updates"] + 1, error=None)
 
             if as_json:
                 event = {
@@ -924,14 +1039,18 @@ def run(
             else:
                 _emit_human_cycle(out, payload, reason="change", changed_count=len(changed), quiet=quiet)
     except KeyboardInterrupt:
+        if status:
+            status.write("stopped")
         if not as_json and not quiet:
             print(f"[{_stamp()}] ColdMemory watch stopped", file=out)
             out.flush()
         return 0
     finally:
+        waiter.close()
         if socket_server:
             socket_server.close()
 
+    status.write("stopped")
     return last_exit_code
 
 
@@ -943,14 +1062,17 @@ def register(commands):
     sub.add_argument("--github", action="store_true")
     sub.add_argument("--github-repo", action="append", default=[])
     sub.set_defaults(run=run)
-    sub.add_argument("--store", help="store folder (default: $XDG_DATA_HOME/coldmemory or ~/.local/share/coldmemory)")
+    sub.add_argument("--store", help="store folder, saved as the active store (default: the active store)")
     sub.add_argument("--id", help="watch only one bundle ID (default: all local unsigned private bundles)")
     sub.add_argument("--sessions", action="store_true",
                      help="also watch and ingest Claude Code and Codex session transcripts")
     sub.add_argument("--sessions-out", help="custom folder for redacted session Markdown (requires --sessions)")
     sub.add_argument("--interval", type=float, default=DEFAULT_INTERVAL,
-                     help=f"poll interval in seconds (default: {DEFAULT_INTERVAL}, min: {MIN_INTERVAL})")
+                     help=f"poll interval in seconds (default: {DEFAULT_INTERVAL}, min: {MIN_INTERVAL}); with the "
+                          "watchfiles package installed, file events start an update sooner")
     sub.add_argument("--once", action="store_true", help="run one initial watch sync pass and exit")
+    sub.add_argument("--status", action="store_true",
+                     help="show whether a watcher is running for this store and its last update (exit code 3 when not)")
     sub.add_argument("--max-cycles", type=int, default=None, help="stop cleanly after N poll cycles")
     sub.add_argument("--quiet", action="store_true", help="suppress startup and up-to-date status lines")
     sub.add_argument("--json", action="store_true", help="emit one JSON event line (NDJSON) per sync pass (or JSON for service commands)")

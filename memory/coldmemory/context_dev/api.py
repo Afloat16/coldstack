@@ -39,14 +39,29 @@ MONITOR_SCHEDULES = {
 class ContextApiError(RuntimeError):
     """Raised on Context.dev HTTP or payload errors (never exposes bearer tokens)."""
 
-    def __init__(self, message: str, *, status_code: int | None = None, error_code: str | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        error_code: str | None = None,
+        final_url: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.error_code = error_code
+        self.final_url = final_url
 
 
 class ZdrOcrConflictError(ContextApiError):
-    """Raised fail-closed when ZDR conflicts with PDF OCR (Context.dev skips OCR under zdr=enabled)."""
+    """Raised fail-closed when ZDR conflicts with PDF OCR or figure descriptions (Context.dev skips both under zdr=enabled)."""
+
+
+ZDR_ERROR_HINTS = {
+    "ZDR_NOT_ENABLED": "Zero data retention is not enabled for this Context.dev organization. "
+    "Run again without --zdr, or ask Context.dev to enable ZDR for your organization.",
+    "ZDR_REQUIRED": "This Context.dev organization requires zero data retention on every call. Run again with --zdr.",
+}
 
 
 def _read_http_error(exc: urllib.error.HTTPError, token: str | None) -> tuple[str | None, str]:
@@ -222,9 +237,19 @@ class ContextApiClient:
             except urllib.error.HTTPError as exc:
                 err_code, detail = _read_http_error(exc, token)
                 if exc.code == 401 and mode == AuthMode.OAUTH and attempt == 0:
-                    refreshed = self.auth.refresh_oauth_token(failed_access_token=token)
-                    token = refreshed.access_token
+                    try:
+                        token = self.auth.refresh_oauth_token(failed_access_token=token).access_token
+                    except ContextAuthError as auth_exc:
+                        if auth_exc.error_code != "invalid_grant" or self.auth.current_auth_mode() != AuthMode.API_KEY:
+                            raise
+                        mode, token = self.auth.get_bearer_token(required_scope=required_scope)
                     continue
+                if exc.code == 403 and err_code in ZDR_ERROR_HINTS:
+                    raise ContextApiError(
+                        f"{method.upper()} {path} failed (HTTP 403, {err_code}): {ZDR_ERROR_HINTS[err_code]}",
+                        status_code=exc.code,
+                        error_code=err_code,
+                    ) from None
                 if expect_zdr and err_code == "PDF_IMAGES_ONLY":
                     raise ZdrOcrConflictError(
                         "PDF contains scanned images only and Context.dev skips OCR when zdr=enabled. "
@@ -307,7 +332,9 @@ class ContextApiClient:
         else:
             formats: dict[str, Any] = {}
             if markdown:
-                formats["markdown"] = {"mainContentOnly": True} if main_content_only else True
+                formats["markdown"] = True
+                if main_content_only:
+                    body["sharedParams"] = {"mainContentOnly": True}
             if html:
                 formats["html"] = True
             if highlights is True:
@@ -336,6 +363,7 @@ class ContextApiClient:
         url_regex: str | None = None,
         search: str | None = None,
         zdr: bool = False,
+        max_age_ms: int | None = None,
         note: str = "map_urls",
     ) -> list[str]:
         """Call GET /v1/web/urls?domain=... and return deduplicated public URLs."""
@@ -351,6 +379,8 @@ class ContextApiClient:
             query["urlRegex"] = url_regex
         if search:
             query["search"] = search
+        if max_age_ms is not None:
+            query["maxAgeMs"] = int(max_age_ms)
         if zdr:
             query["zdr"] = "enabled"
         resp = self.request_json("GET", "/web/urls", query=query, required_scope="data:execute", allow_keyless=False, expect_zdr=zdr, note=note)
@@ -379,13 +409,15 @@ class ContextApiClient:
         start_page: int | None = None,
         end_page: int | None = None,
         zdr: bool = False,
+        force_ocr: bool = False,
+        describe_figures: bool = False,
         note: str = "parse_document",
         raw_bytes: bytes | None = None,
     ) -> dict[str, Any]:
         """Upload a local PDF/DOCX/PPTX/XLSX to POST /v1/parse with strict ZDR-vs-OCR fail-closed guard."""
-        if zdr and ocr:
+        if zdr and (ocr or force_ocr or describe_figures):
             raise ZdrOcrConflictError(
-                "Refused ocr=True with zdr=True: Context.dev skips PDF OCR when zdr=enabled. "
+                "Refused OCR or figure descriptions with zdr=True: Context.dev skips both when zdr=enabled. "
                 "Keep scanned private PDFs on local offline OCR, or pass zdr=False explicitly for public documents."
             )
         p = Path(file_path).expanduser()
@@ -398,9 +430,13 @@ class ContextApiClient:
             raise SecurityError(f"Input document is empty: {p}")
 
         query: dict[str, Any] = {
-            "ocr": ocr,
+            "ocr": ocr or force_ocr,
             "includeNumberedPages": include_numbered_pages,
         }
+        if force_ocr:
+            query["forceOcr"] = True
+        if describe_figures:
+            query["describeFigures"] = True
         ext = p.suffix.lstrip(".").lower()
         if ext:
             query["extension"] = ext

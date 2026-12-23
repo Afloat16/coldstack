@@ -15,6 +15,7 @@ from pathlib import Path
 
 from .ingest import Refused, read_bytes
 from .redact import scrub
+from . import plain_error
 
 MAX_PATTERN = 256
 MAX_REGEX_LINE = 4096
@@ -272,10 +273,10 @@ def main(argv=None):
                             trust_key=args.trust_key, local_unsigned=args.local_unsigned,
                             require_signed=args.require_signed, role=args.role, rbac_policy=args.rbac)
     except AccessDeniedError as error:
-        sys.stderr.write(f"coldmemory: {scrub(str(error))}\n")
+        sys.stderr.write(f"coldmemory: {scrub(plain_error(error))}\n")
         return 2
     except (OSError, ValueError) as error:
-        sys.exit(f"coldmemory: {scrub(str(error))}")
+        sys.exit(f"coldmemory: {scrub(plain_error(error))}")
     if args.json:
         print(json.dumps(result))
     elif args.count:

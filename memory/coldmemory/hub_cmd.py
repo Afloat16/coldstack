@@ -65,8 +65,9 @@ def status(args):
         except HubRejected as error:
             print(f'coldmemory hub: the hub refused the request (HTTP {error.status})', file=sys.stderr)
             return 1
-        except (OSError, ValueError):
-            print(f'coldmemory hub: no hub answered at {args.url}', file=sys.stderr)
+        except (OSError, ValueError) as error:
+            print(client._notice(error).get('notice') and f'coldmemory hub: {args.url} did not answer within the safety time limit'
+                  or f'coldmemory hub: no hub answered at {args.url}', file=sys.stderr)
             return 1
         _emit(args, health, f"hub ok: version {health.get('version')}, {health.get('streams')} streams, "
                             f"{health.get('archive_cards')} archived cards")
@@ -78,6 +79,8 @@ def route(args):
     def run(client):
         result = client.route(args.prompt, max_tokens=args.max_tokens, clean_slate=args.clean_slate)
         _emit(args, result, result.get('packet', ''))
+        if result.get('notice') and not args.json:
+            print(result['notice'], file=sys.stderr)
         if result.get('source') == 'auth_error':
             print(f"coldmemory hub: the hub refused the token (HTTP {result.get('status')})", file=sys.stderr)
             return 1
@@ -93,8 +96,17 @@ def flush(args):
                               for item in result['rejected']]
         _emit(args, result, f"flushed {result['flushed']} batches ({result['added']} new events), "
                             f"{result['remaining']} waiting, {len(result['rejected'])} rejected")
+        if result.get('notice') and not args.json:
+            print(result['notice'], file=sys.stderr)
         return 1 if result['remaining'] or result['rejected'] else 0
     return _with_client(args, run)
+
+
+def _port(text):
+    import argparse
+    if not text.isdigit() or int(text) > 65535:
+        raise argparse.ArgumentTypeError(f'{text!r} is not a port; use a number from 0 to 65535')
+    return int(text)
 
 
 def register(commands):
@@ -105,7 +117,7 @@ def register(commands):
     sub.set_defaults(run=serve)
     sub.add_argument('--store', required=True)
     sub.add_argument('--host', default='127.0.0.1')
-    sub.add_argument('--port', type=int, default=8765)
+    sub.add_argument('--port', type=_port, default=8765, help='0-65535 (default: 8765)')
     sub.add_argument('--owner-token-env', default='COLDMEMORY_HUB_OWNER_TOKEN')
     sub.add_argument('--agent-token-env', default='COLDMEMORY_HUB_AGENT_TOKEN')
 

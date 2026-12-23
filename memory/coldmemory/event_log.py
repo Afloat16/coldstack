@@ -1,12 +1,12 @@
 """Rebuildable provenance events. Adapters read sources; checkpoints commit with evidence."""
 
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
 import re
 import sqlite3
-import subprocess
-import tempfile
 from datetime import datetime, timedelta, timezone
 from enum import IntEnum
 from pathlib import Path
@@ -90,11 +90,15 @@ def _object(value):
 
 
 def owner_spans(text):
-    """Return contiguous original character ranges, excluding pastes, quotes and echoes."""
+    """Return contiguous original character ranges, excluding pastes, quotes, echoes and text a renderer hides:
+    HTML comments, markdown comment lines and a leading YAML frontmatter block."""
     excluded = []
     for pattern in (r'(?ms)^\s*(`{3,}|~{3,})[^\n]*\n.*?(?:^\s*\1[^\n]*(?:\n|$)|\Z)',
                     r'(?m)^\s*>[^\n]*(?:\n|$)',
                     r'(?is)<pasted_content\b[^>]*>.*?(?:</pasted_content>|\Z)',
+                    r'(?s)<!--.*?(?:-->|\Z)',
+                    r'(?m)^[ \t]*\[[^\]\n]*\]:[ \t]*(?:#|<>)[^\n]*(?:\n|$)',
+                    r'(?ms)\A\s*---[ \t]*\n.*?^---[ \t]*$',
                     r'(?is)<!--\s*coldmemory\b.*?(?:<!--\s*/coldmemory\s*-->|\Z)',
                     r'(?is)<coldmemory\b[^>]*>.*?(?:</coldmemory>|\Z)'):
         excluded.extend((m.start(), m.end()) for m in re.finditer(pattern, text))
@@ -148,22 +152,33 @@ class EventStore:
         self.path = Path(store) / '_ledger' / 'private' / 'events.sqlite'
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(self.path.parent, 0o700)
-        fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
-        os.close(fd)
+        # Closing any descriptor of the database file drops SQLite's locks on it for this whole process, so the file
+        # is only opened here to create it, and openers queue on the folder instead.
+        with contextlib.suppress(FileExistsError):
+            os.close(os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600))
         os.chmod(self.path, 0o600)
-        self.db = sqlite3.connect(self.path)
-        self.db.row_factory = sqlite3.Row
-        self.db.execute('PRAGMA foreign_keys=ON')
-        self.db.execute('PRAGMA journal_mode=WAL')
-        self.db.executescript(SCHEMA)
+        queue = os.open(self.path.parent, os.O_RDONLY)
+        try:
+            # Two openers switching a new file to WAL at once fail with "database is locked"; open one at a time.
+            fcntl.flock(queue, fcntl.LOCK_EX)
+            self.db = sqlite3.connect(self.path)
+            self.db.row_factory = sqlite3.Row
+            self.db.execute('PRAGMA foreign_keys=ON')
+            self.db.execute('PRAGMA journal_mode=WAL')
+            self.db.executescript(SCHEMA)
+        except sqlite3.DatabaseError as error:
+            error.args = (f'{self.path}: {error}',)
+            raise
+        finally:
+            os.close(queue)
 
     def close(self):
         self.db.close()
 
-    def checkpoint(self, feed, events=(), spans=(), edges=(), before_commit=None):
+    def checkpoint(self, feed, events=(), spans=(), edges=(), before_commit=None, *, owner_witness=None):
         """Insert immutable revisions and move the cursor under the same write lock."""
         count = 0
-        spans = tuple(spans)
+        spans = list(spans)
         witnesses = {span['eid']: span for span in spans}
         with self.db:
             self.db.execute('BEGIN IMMEDIATE')
@@ -171,13 +186,29 @@ class EventStore:
             if 'expected_cursor' in feed and (previous['cursor'] if previous else None) != feed['expected_cursor']:
                 raise ValueError('feed checkpoint changed; retry')
             self.db.execute('INSERT OR IGNORE INTO feed(fid) VALUES (?)', (feed['fid'],))
+            from .memory_control import policy, hidden_event
+            from .directives import incognito
+            controls = policy(self.path.parent)
+            skipped = set()
             for item in events:
                 event = dict(item)
+                # A stored decision can quote a privacy instruction without issuing one.
+                kind = event.get('kind')
+                normative = kind in ('standing_rule', 'rule', 'decision', 'retraction', 'owner_gave')
+                conversational = not normative and kind not in ('probe', 'github_status') and feed.get('adapter') != 'ledger'
+                if hidden_event(controls, event) or (conversational and incognito(event.get('text'))):
+                    skipped.add(event["eid"])
+                    continue
                 tier = ProvenanceTier(event['tier'])
                 if tier == ProvenanceTier.T3_NOISE:
                     continue
-                if event.get('kind') in ('standing_rule', 'rule', 'decision', 'retraction', 'owner_gave') and tier != ProvenanceTier.T0_OWNER:
+                if normative and tier != ProvenanceTier.T0_OWNER:
                     raise ValueError('normative event requires owner provenance')
+                if tier == ProvenanceTier.T0_OWNER and owner_witness is not None:
+                    # Hub witnesses persist raw text, so create them only after the privacy gate.
+                    span = owner_witness(event)
+                    spans.append(span)
+                    witnesses[span['eid']] = span
                 ref = event.get('ref', {})
                 text = _str(event.get('text'))
                 label = _str(event.get('label'))
@@ -204,6 +235,8 @@ class EventStore:
                                     tuple(span[k] for k in ('sid','eid','source_path','byte_lo','byte_hi',
                                                            'line_lo','line_hi','sha256')))
             for left, relation, right, witness in edges:
+                if witness in skipped or left in skipped or right in skipped:
+                    continue
                 if relation not in RELATIONS:
                     raise ValueError('invalid edge relation')
                 row = self.db.execute('SELECT tier FROM event WHERE eid=?', (witness,)).fetchone()
@@ -432,9 +465,10 @@ def ingest_t3_events(store, path=None, *, limit=1024, initial_cursor=None, backf
     return result
 
 
-def ingest_jsonl_transcript(store, path, provider):
-    """Tail standalone client logs. T3-managed and sidechain sessions fail closed."""
-    from .sessions import _lines, _text
+def ingest_jsonl_transcript(store, path, provider, *, ledger_folder=None):
+    """Tail standalone logs, delivering pending owner turns before checkpointing when a ledger is supplied."""
+    from . import ledger
+    from .sessions import _lines, _text, message
     store = _store(store)
     path = Path(path).resolve()
     if provider not in ('claude', 'codex'):
@@ -460,13 +494,17 @@ def ingest_jsonl_transcript(store, path, provider):
             row = _object(raw) if raw else {}
             if _managed_jsonl(row, _json(row)):
                 managed = True
+        resume, told = offset, saved.get('turns', 0)
+        previous = saved.get('previous', '')
+        if ledger_folder is not None:
+            offset = min(offset, told)
         stream.seek(offset)
         events, spans, edges = [], [], []
         processed = 0
         for raw, size in _lines(stream):
             start = offset
             offset += size
-            processed += 1
+            processed += start >= resume
             if raw is None:
                 continue
             row = _object(raw)
@@ -474,6 +512,10 @@ def ingest_jsonl_transcript(store, path, provider):
                 info = row.get('payload', {})
                 direct = info.get('source') in ('cli', 'vscode')
                 managed = managed or bool(info.get('parent_thread_id')) or not direct
+            if ledger_folder is not None and start >= told:
+                found = message(row)
+                if found and found[0] == 'assistant':
+                    previous = scrub(found[2])[-400:]
             p = row.get('message') if isinstance(row.get('message'), dict) else row.get('payload', {})
             if not isinstance(p, dict):
                 continue
@@ -491,12 +533,18 @@ def ingest_jsonl_transcript(store, path, provider):
             native = row.get('uuid') or p.get('id') or str(start)
             e, s, g, tier = _records(fid, native, _hash(incarnation + _hash(raw)), text, provider, meta, str(path) + '#' + str(start),
                                      row.get('timestamp'), provider, {'jsonl_byte_lo': start, 'jsonl_byte_hi': offset, 'incarnation': incarnation})
-            events.extend(e); spans.extend(s); edges.extend(g)
+            if start >= resume:
+                events.extend(e); spans.extend(s); edges.extend(g)
+            if ledger_folder is not None and tier == ProvenanceTier.T0_OWNER and e and start >= told:
+                ledger.remember_turn(ledger_folder, text.strip(), source=path.stem, previous=previous,
+                                     when=_str(row.get('timestamp')) or None)
         feed = dict(fid=fid, scope='private', adapter=provider, source_identity=str(path), incarnation=incarnation,
-                    cursor=_json(dict(offset=offset, managed=managed, direct=direct, generation=generation)),
+                    cursor=_json(dict(offset=offset, managed=managed, direct=direct, generation=generation,
+                                      turns=offset if ledger_folder is not None else told, previous=previous)),
                     verified_through=str(offset), coverage_state='truncated_reset' if reset else 'tailing',
                     expected_cursor=prior[0] if prior else None)
-        return dict(added=store.checkpoint(feed, events, spans, edges), processed=processed, coverage_state=feed['coverage_state'])
+        return dict(added=store.checkpoint(feed, events, spans, edges), processed=processed,
+                    coverage_state=feed['coverage_state'])
 
 
 def scan_reality_paths(store, paths, *, recursive=True):
@@ -560,6 +608,7 @@ def scan_reality_paths(store, paths, *, recursive=True):
                 summary = {k: obj[k] for k in ('status', 'verdict', 'result', 'count', 'total') if k in obj}
                 if summary:
                     probes.append((str(file), _json(summary), None, 0, 0, ''))
+        import subprocess
         try:
             git = subprocess.run(['git', '-C', str(path if path.is_dir() else path.parent), 'log', '-5', '--format=%H %s'],
                                  capture_output=True, text=True, timeout=5, check=True)
@@ -616,6 +665,7 @@ def _purge_machine_turns(path, backup):
         fd = os.open(backup_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         with os.fdopen(fd, 'wb') as out:
             out.write(original); out.flush(); os.fsync(out.fileno())
+    import tempfile
     fd, temporary = tempfile.mkstemp(prefix=path.name + '.', dir=path.parent)
     try:
         with os.fdopen(fd, 'wb') as out:

@@ -72,3 +72,9 @@ python benchmarks/memory-arena/run_arena.py --systems ai-memory-book --out arena
 
 Omit the build step to use the Python fallback. With this checkout on the
 path, the default run includes the new adapter alongside the original three.
+
+The [four-system run](results/ai-memory-book/LEADERBOARD.md) and its
+[raw results](results/ai-memory-book/leaderboard.json) were generated
+together on 2026-12-15 with the adapter revision in [7a617ee7](https://github.com/Afloat16/coldstack/commit/7a617ee7dfae717e95e8b40e458a11c9976996fb).
+Compare systems within that run. The main leaderboard uses a different
+runner revision and machine.
